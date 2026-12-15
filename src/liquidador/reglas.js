@@ -100,6 +100,46 @@ export function resumirCompra(c) {
   };
 }
 
+/**
+ * Margen de lo vendido en caja, o null si no se puede saber. `impuestos` junta
+ * IVA e ICO; el ICO es parte de la venta porque el costo también lo trae.
+ */
+export function margenVendido({ ventas, costo, impuestos }, iva) {
+  if (!(ventas > 0) || !(costo > 0) || iva == null) return null;
+  const ico = impuestos - ventas * (iva / 100);
+  // Menos del 1 % es redondeo de caja, no impuesto al consumo.
+  const sinIva = ventas + (ico > ventas * 0.01 ? ico : 0);
+  return Math.round(((sinIva - costo) / sinIva) * 10000) / 100;
+}
+
+/**
+ * Códigos que se venden por debajo del margen mínimo de su grupo. Primero donde
+ * más plata falta para llegar al mínimo: 2 puntos en un producto que vende
+ * millones pesan más que 20 en uno que casi no sale.
+ */
+export function conMargenBajo(ventas, minimos) {
+  return ventas.map((v) => {
+    const margen = margenVendido(v, ivaDelTipo(v.tipo));
+    const minimo = minimos[v.grupo] ?? politicaInicial(v.grupo).minimo;
+    return { item: v.item, falta: margen == null ? 0 : (minimo - margen) * v.ventas };
+  }).filter((v) => v.falta > 0).sort((a, b) => b.falta - a.falta).map((v) => v.item);
+}
+
+/** Etiquetas que cada tienda debe cambiar. Si un precio se publicó dos veces para el mismo día, vale el último. */
+export function etiquetasPorTienda(publicaciones) {
+  const cambios = new Map();
+  for (const p of publicaciones) {
+    for (const l of p.lineas) {
+      cambios.set(`${p.item}/${l.lista}/${l.um}`, { item: p.item, descripcion: p.descripcion, lista: l.lista, um: l.um, precioAnterior: l.precioAnterior, precio: l.precio });
+    }
+  }
+  const visibles = [...cambios.values()].filter((c) => c.precio !== c.precioAnterior)
+    .sort((a, b) => a.descripcion.localeCompare(b.descripcion, "es") || a.um.localeCompare(b.um));
+  return SEDES.map(({ lista, nombre }) => ({
+    lista, nombre, cambios: visibles.filter((c) => c.lista === lista).map(({ lista: _lista, ...c }) => c),
+  })).filter((t) => t.cambios.length);
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIAS_MAXIMOS = 90;
 

@@ -4,7 +4,7 @@ import express from "express";
 import { puedeVer } from "../auth/permisos.js";
 import { respuestaError } from "../http.js";
 import { ErrorCalculo } from "./calculo.js";
-import { consultarFiltros, guardarPolitica, listarPublicaciones } from "./consultas.js";
+import { guardarPolitica, listarPublicaciones } from "./consultas.js";
 import { ErrorSolicitud, hoyEnColombia, leerItem, leerPolitica, leerPublicacion, texto } from "./reglas.js";
 import { crearServicio } from "./servicio.js";
 import { crearSiesa, ErrorSiesa } from "./siesa.js";
@@ -47,7 +47,7 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
     if (!puedePublicar(request)) throw new ErrorSolicitud("Su usuario puede consultar, pero no cambiar precios.", 403);
   };
 
-  router.get("/filtros", responder("No fue posible consultar los filtros.", () => consultarFiltros(pool)));
+  router.get("/filtros", responder("No fue posible consultar los filtros.", (r) => servicio.filtros(r.query)));
   router.get("/items", responder("No fue posible consultar el catálogo.", (r) => servicio.catalogo(r.query)));
   router.get("/margenes", responder("No fue posible consultar los márgenes.", (r) => {
     const items = [...new Set(texto(r.query.items).split(",").map(leerItem).filter(Boolean))].slice(0, 50);
@@ -70,6 +70,7 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
 
   router.get("/publicaciones", responder("No fue posible consultar el historial.", (r) =>
     listarPublicaciones(pool, { item: r.query.item ? leerItem(r.query.item) : null })));
+  router.get("/etiquetas", responder("No fue posible consultar las etiquetas.", (r) => servicio.etiquetas(texto(r.query.fecha))));
   router.post("/publicaciones", responder("No fue posible publicar los precios.", (r) => {
     exigirPublicar(r);
     return servicio.publicar(leerPublicacion(r.body, hoyEnColombia()), r.usuario);

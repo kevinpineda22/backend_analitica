@@ -3,10 +3,12 @@
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
-  ErrorSolicitud, hoyEnColombia, ivaDelTipo, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sumarDias, texto,
+  conMargenBajo, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo, margenVendido, politicaInicial, preciosPorUnidad,
+  resumirCompra, SEDES, sumarDias, texto,
 } from "./reglas.js";
 import { armarPlano } from "./siesa.js";
 
+const VIGENCIA_VENTAS_MS = 10 * 60_000;
 const sinTabla = (error) => error?.code === "42P01" || error?.code === "3F000";
 const pesos = (n) => `$${Math.round(n).toLocaleString("es-CO")}`;
 
@@ -25,6 +27,20 @@ async function enTandas(elementos, limite, tarea) {
 
 export function crearServicio({ pool, siesa, ahora = () => new Date(), log = console.error }) {
   const hoy = () => hoyEnColombia(ahora());
+  const inicioVentas = () => `${sumarDias(`${hoy().slice(0, 7)}-01`, -1).slice(0, 7)}-01`;
+
+  // Suma toda la venta de dos meses: se guarda un rato, los mínimos se leen siempre.
+  // Se guarda la PROMESA: el listado y los filtros la piden a la vez y se calcula una sola.
+  let ventas = null;
+  async function itemsConMargenBajo() {
+    if (!ventas || ahora() - ventas.leidas > VIGENCIA_VENTAS_MS) {
+      const propia = { filas: bd.consultarVentasVendibles(pool, inicioVentas()), leidas: ahora() };
+      ventas = propia;
+      propia.filas.catch(() => { if (ventas === propia) ventas = null; });
+    }
+    return conMargenBajo(await ventas.filas, await bd.consultarMinimos(pool));
+  }
+  const soloItemsDe = (filtros) => (filtros.cambio === "margen" ? itemsConMargenBajo() : null);
 
   async function exigirItem(item) {
     const producto = await bd.consultarItem(pool, item);
@@ -50,23 +66,21 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return ico;
   }
 
-  async function catalogo(filtros) {
-    const datos = await bd.consultarCatalogo(pool, filtros);
+  const filtros = async (pedido) => bd.consultarFiltros(pool, pedido, await soloItemsDe(pedido));
+
+  async function catalogo(pedido) {
+    const datos = await bd.consultarCatalogo(pool, pedido, await soloItemsDe(pedido));
     return { ...datos, items: datos.items.map(({ tipo, ...i }) => ({ ...i, iva: ivaDelTipo(tipo) })) };
   }
 
   /** Margen real de lo vendido en el mes y el anterior, por ítem. */
   async function margenes(items) {
-    const inicio = `${sumarDias(`${hoy().slice(0, 7)}-01`, -1).slice(0, 7)}-01`;
+    const inicio = inicioVentas();
     const tipos = new Map((await bd.consultarTipos(pool, items)).map((t) => [t.item, ivaDelTipo(t.tipo)]));
     const salida = {};
     for (const v of await bd.consultarVentas(pool, items, inicio)) {
-      const iva = tipos.get(v.item);
-      if (!(v.ventas > 0) || !(v.costo > 0) || iva == null) continue;
-      const ico = v.impuestos - v.ventas * (iva / 100);
-      // Menos del 1 % es redondeo de caja, no impuesto al consumo.
-      const sinIva = v.ventas + (ico > v.ventas * 0.01 ? ico : 0);
-      salida[v.item] = Math.round(((sinIva - v.costo) / sinIva) * 10000) / 100;
+      const margen = margenVendido(v, tipos.get(v.item));
+      if (margen != null) salida[v.item] = margen;
     }
     return { desde: inicio, margenes: salida };
   }
@@ -126,13 +140,32 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return lineas.filter((l) => !filas[l.lista].some((f) => f.um === l.um && f.desde === fechaActivacion && Math.abs(f.precio - l.precio) < 0.01));
   }
 
+  /** El precio ya está en SIESA; falta saber si el impuesto quedó como se envió. */
+  async function comprobarIco({ item, fechaActivacion, lineas }) {
+    const conIco = lineas.filter((l) => l.ico > 0);
+    if (!conIco.length) return { estado: "confirmada", detalle: null };
+    const llave = (l) => `${l.lista}/${l.um}`;
+    let icos;
+    try {
+      icos = await siesa.leerIcoLista(item, fechaActivacion, conIco.map(llave));
+    } catch (error) {
+      log("[liquidador] relectura del ICO:", error.message);
+      return { estado: "sin_confirmar", detalle: "Los precios quedaron en SIESA, pero no se pudo releer el ICO." };
+    }
+    const distintos = conIco.filter((l) => llave(l) in icos && !(Math.abs((icos[llave(l)] ?? 0) - l.ico) < 0.01));
+    if (distintos.length) {
+      const detalle = distintos.map((l) => `${l.lista} ${l.um} (se envió ${pesos(l.ico)} y SIESA tiene ${pesos(icos[llave(l)] ?? 0)})`).join(", ");
+      return { estado: "sin_confirmar", detalle: `Los precios quedaron en SIESA, pero el ICO no coincide en: ${detalle}.` };
+    }
+    const sinLeer = conIco.filter((l) => !(llave(l) in icos));
+    if (sinLeer.length) return { estado: "sin_confirmar", detalle: `Los precios quedaron en SIESA, pero no se encontró el ICO de: ${sinLeer.map((l) => `${l.lista} ${l.um}`).join(", ")}.` };
+    return { estado: "confirmada", detalle: "Precios e ICO comprobados en SIESA." };
+  }
+
   async function resolverLectura(publicacion) {
     try {
       const faltan = await comprobar(publicacion);
-      const conIco = publicacion.lineas.some((l) => l.ico > 0);
-      if (!faltan.length) {
-        return { estado: "confirmada", detalle: conIco ? "Precios comprobados en SIESA. El ICO se envió, pero no hay consulta para releerlo: verifíquelo en SIESA." : null };
-      }
+      if (!faltan.length) return comprobarIco(publicacion);
       return { estado: "sin_confirmar", detalle: `SIESA no muestra el precio nuevo en: ${faltan.map((l) => `${l.lista} ${l.um}`).join(", ")}.` };
     } catch (error) {
       log("[liquidador] relectura:", error.message);
@@ -171,7 +204,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       if (vigente !== l.precioAnterior) cambiaron.push(llave);
       const cuenta = desglosar({ precio: l.precio, costo: costo * factor, iva: producto.iva, ico: l.ico });
       if (cuenta.utilidad < 0) bajoCosto.push(llave);
-      return { ...l, factor, margen: cuenta.margen };
+      return { ...l, nombre: SEDES.find((s) => s.lista === l.lista).nombre, factor, margen: cuenta.margen };
     });
     if (cambiaron.length) throw new ErrorSolicitud(`El precio cambió en SIESA mientras liquidaba (${cambiaron.join(", ")}). Actualice los precios y revise de nuevo.`, 409);
     if (bajoCosto.length && solicitud.motivo.length < 5) {
@@ -213,5 +246,12 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return bd.consultarPublicacion(pool, id);
   }
 
-  return { catalogo, margenes, ficha, precios, publicar, verificar };
+  /** Qué etiquetas cambia cada tienda en una fecha. Sin fecha: la próxima con cambios. */
+  async function etiquetas(pedida) {
+    const fechas = await bd.consultarFechasDeCambio(pool, sumarDias(hoy(), -7));
+    const fecha = fechas.includes(pedida) ? pedida : fechas.find((f) => f >= hoy()) ?? fechas.at(-1) ?? null;
+    return { fechas, fecha, tiendas: fecha ? etiquetasPorTienda(await bd.consultarCambiosDelDia(pool, fecha)) : [] };
+  }
+
+  return { filtros, catalogo, margenes, ficha, precios, publicar, verificar, etiquetas };
 }

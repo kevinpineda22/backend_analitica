@@ -3,7 +3,8 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { costoConMerma, desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { ivaDelTipo, leerItem, leerPublicacion, preciosPorUnidad, resumirCompra } from "../src/liquidador/reglas.js";
+import { consultarFiltros } from "../src/liquidador/consultas.js";
+import { conMargenBajo, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, margenVendido, preciosPorUnidad, resumirCompra } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTAS_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
 import { armarPlano, crearSiesa } from "../src/liquidador/siesa.js";
@@ -57,6 +58,35 @@ test("vigente es la última activación que ya llegó; un precio inactivado no r
 test("el costo de una compra se arma como en SIESA: sin IVA y con ICO", () => {
   const c = resumirCompra({ fecha: "2026-12-09", um: "P6", cantidad: 2352, bruto: 4627540, descuentos: 0, ico: 1196694, otros: 0 });
   assert.equal(c.costo, 2476.29); // = ultimocostounitario de SIESA
+});
+
+test("margen bajo: por debajo del mínimo del grupo, primero donde más plata falta", () => {
+  const v = (item, ventas, costo, o = {}) => ({ item, ventas, costo, impuestos: ventas * 0.19, tipo: "INVENTARIO 19%", grupo: "32-GRANOS", ...o });
+  assert.equal(margenVendido(v("1", 1000, 900), 19), 10);
+  assert.equal(margenVendido(v("1", 1000, 0), 19), null);
+  assert.equal(margenVendido(v("1", 1000, 900), null), null);
+  const ventas = [v("poco", 1000, 990), v("mucho", 100000, 90000), v("bien", 1000, 800), v("sinIva", 1000, 990, { tipo: "OTRO" }), v("sinCosto", 1000, 0)];
+  assert.deepEqual(conMargenBajo(ventas, {}), ["mucho", "poco"]);
+  assert.deepEqual(conMargenBajo(ventas, { "32-GRANOS": 5 }), ["poco"]);
+});
+
+test("etiquetas: vale el último precio publicado para ese día y se omite lo que no cambia", () => {
+  const p = (item, lineas) => ({ item, descripcion: `Producto ${item}`, lineas });
+  const l = (lista, precio, precioAnterior = 1000) => ({ lista, um: "UND", precio, precioAnterior, margen: 20, ico: 0 });
+  const tiendas = etiquetasPorTienda([p("1", [l("P01", 1200), l("P02", 1200)]), p("1", [l("P01", 1300), l("P02", 1000)])]);
+  assert.deepEqual(tiendas, [{ lista: "P01", nombre: "Copacabana Principal", cambios: [{ item: "1", descripcion: "Producto 1", um: "UND", precioAnterior: 1000, precio: 1300 }] }]);
+});
+
+test("filtros: cada lista se acota con los otros filtros, no con el propio", async () => {
+  let consulta;
+  const pool = { query: async (sql, valores) => { consulta = { sql, valores }; return { rows: [{ filtro: "marcas", valor: "COLANTA", total: 3 }] }; } };
+  const salida = await consultarFiltros(pool, { negocio: "Fruver", marca: "COLANTA" });
+  assert.deepEqual(salida, { negocios: [], proveedores: [], marcas: [{ valor: "COLANTA", total: 3 }], grupos: [], subgrupos: [] });
+  assert.deepEqual(consulta.valores, ["Fruver", "COLANTA"]);
+  const lista = (nombre) => consulta.sql.split("SELECT '").find((p) => p.startsWith(nombre));
+  assert.match(lista("marcas"), /negocio = \$1/);
+  assert.doesNotMatch(lista("marcas"), /marca = \$2/);
+  assert.match(lista("grupos"), /negocio = \$1 AND marca = \$2/);
 });
 
 const solicitud = (o = {}) => ({
@@ -132,6 +162,24 @@ test("un filtro que SIESA no entiende es un error, no una lista vacía", async (
   await assert.rejects(crearSiesa({ env: {} }).leerUnidades("1"), /no tiene configurado/);
 });
 
+test("el ICO se busca entre lo más reciente y para cuando lo encuentra", async () => {
+  const f = (o) => ({ Item: 2582, Lista: "P01", UM: "P6  ", FechaActivacion: "2026-12-16T00:00:00", Impuesto: "ICO ", Valor: 3053, ...o });
+  const relleno = Array.from({ length: 999 }, () => f({ Item: 1 }));
+  const paginas = [[...relleno, f({ FechaActivacion: "2026-09-12T00:00:00", Valor: 2909 })], [...relleno, f()], [f({ UM: "UND", Impuesto: null, Valor: null })]];
+  const pedidos = [];
+  const siesa = crearSiesa({ env, fetchImpl: async (url) => {
+    const p = new URL(url).searchParams;
+    assert.equal(p.get("descripcion"), "merkahorro__precios_ico");
+    assert.equal(p.has("parametros"), false); // la consulta propia los rechaza
+    pedidos.push(p.get("paginacion"));
+    return respuesta(paginas[pedidos.length - 1]);
+  } });
+  assert.deepEqual(await siesa.leerIcoLista("2582", "2026-12-16", ["P01/P6"]), { "P01/P6": 3053 });
+  assert.equal(pedidos.length, 2);
+  pedidos.length = 0;
+  assert.deepEqual(await siesa.leerIcoLista("2582", "2026-12-16", ["P01/P6", "P01/UND"]), { "P01/P6": 3053, "P01/UND": null });
+});
+
 test("publicar distingue aceptado, rechazado e incierto", async () => {
   const con = (fetchImpl) => crearSiesa({ env, fetchImpl }).publicar({ Precios: [] });
   let url;
@@ -144,7 +192,7 @@ test("publicar distingue aceptado, rechazado e incierto", async () => {
 });
 
 /* ── Flujo de publicación ───────────────────────────────────────────────── */
-function montar({ envio = true, vigente = 18900, resultado = { resultado: "aceptado", respuesta: { codigo: 0 } }, queda = true, icoCompra = 1196694 } = {}) {
+function montar({ envio = true, vigente = 18900, resultado = { resultado: "aceptado", respuesta: { codigo: 0 } }, queda = true, icoCompra = 1196694, icos = async () => ({ "P01/P6": 3053 }) } = {}) {
   const guardadas = new Map();
   const enviados = [];
   const pool = {
@@ -170,6 +218,7 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
       { um: "P6", precio: vigente, desde: "2026-09-12", hasta: null, actualizado: "", id: 1 },
       ...(enviados.length && queda ? [{ um: "P6", precio: 19900, desde: "2026-12-16", hasta: null, actualizado: "", id: 2 }] : []),
     ],
+    leerIcoLista: icos,
     publicar: async (plano) => {
       // El registro tiene que existir ANTES de llamar a SIESA.
       assert.equal(guardadas.get(ID)?.estado, "enviando");
@@ -186,6 +235,7 @@ test("publica, relee SIESA y confirma; repetir el mismo envío no manda dos vece
   const m = montar();
   const p = await m.publicar();
   assert.equal(p.estado, "confirmada");
+  assert.match(p.detalle, /Precios e ICO comprobados/);
   assert.equal(p.lineas[0].factor, 6);
   assert.equal(p.lineas[0].margen, 11.64); // contra el costo más alto: 2.534,59 × 6
   assert.equal(m.enviados[0]["Impuestos en valor"].length, 1);
@@ -208,6 +258,19 @@ test("aceptado pero sin el precio en SIESA = sin confirmar, y verificar no reenv
   assert.equal(m.enviados.length, 1);
   assert.equal((await montar({ resultado: { resultado: "rechazado", detalle: "x" } }).publicar()).estado, "rechazada");
   assert.equal((await montar({ resultado: { resultado: "incierto", detalle: "x" } }).publicar()).estado, "incierta");
+});
+
+test("solo confirma si el ICO quedó como se envió", async () => {
+  for (const [icos, detalle] of [
+    [async () => ({ "P01/P6": 509 }), /se envió \$3\.053 y SIESA tiene \$509/],
+    [async () => ({ "P01/P6": null }), /SIESA tiene \$0/],
+    [async () => ({}), /no se encontró el ICO de: P01 P6/],
+    [async () => { throw new Error("401"); }, /no se pudo releer el ICO/],
+  ]) {
+    const p = await montar({ icos }).publicar();
+    assert.equal(p.estado, "sin_confirmar");
+    assert.match(p.detalle, detalle);
+  }
 });
 
 test("no publica si el precio cambió, si falta el ICO o si vende a pérdida sin motivo", async () => {

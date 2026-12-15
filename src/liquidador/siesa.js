@@ -10,6 +10,10 @@
 
    Los textos del filtro van con comillas simples DOBLES: ''P01''.
 
+   RELEER EL ICO: la consulta estándar no lo trae. Se usa una propia de Connekta,
+   `merkahorro__precios_ico` (docs/CONSULTA_ICO_CONNEKTA.md). No admite filtros,
+   pero trae primero lo último que se modificó: lo recién publicado está arriba.
+
    PUBLICAR: un solo POST al conector PRECIOS_ICO_MERKAHORRO (265127), sin
    reintento interno. Está APAGADO salvo que LIQUIDADOR_SIESA_ENVIO=1: apagado,
    se arma y se guarda todo, pero no se llama a SIESA.
@@ -19,6 +23,8 @@ import { texto } from "./reglas.js";
 
 const FILAS_PAGINA = 100;
 const ESPERA_MS = 30_000;
+const FILAS_ICO = 1000;
+const PAGINAS_ICO = 3;
 const PARTES = 6;
 const DIA = 86_400_000;
 const PRIMERA_FECHA = Date.parse("2015-01-01T00:00:00Z");
@@ -83,9 +89,8 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     if (!env.CONNI_KEY || !env.CONNI_TOKEN) throw new ErrorSiesa("El servidor no tiene configurado el acceso a SIESA.");
   }
 
-  async function leerUnaVez(descripcion, parametros) {
-    const base = env.SIESA_ESTANDAR_URL || "https://servicios.siesacloud.com/api/siesa/v3/ejecutarconsultaestandar";
-    const query = new URLSearchParams({ idCompania: idCompania(), descripcion, paginacion: `numPag=1|tamPag=${FILAS_PAGINA}`, parametros });
+  async function pedir(base, descripcion, paginacion, parametros) {
+    const query = new URLSearchParams({ idCompania: idCompania(), descripcion, paginacion, ...(parametros && { parametros }) });
     let respuesta;
     try {
       respuesta = await fetchImpl(`${base}?${query}`, { headers: credenciales(), signal: AbortSignal.timeout(ESPERA_MS) });
@@ -103,14 +108,39 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     return filas;
   }
 
-  async function leer(descripcion, parametros) {
+  async function conReintento(tarea) {
     exigirCredenciales();
     try {
-      return await leerUnaVez(descripcion, parametros);
+      return await tarea();
     } catch (error) {
       if (!error.reintentable) throw error;
-      return leerUnaVez(descripcion, parametros);
+      return tarea();
     }
+  }
+
+  const leer = (descripcion, parametros) => conReintento(() => pedir(
+    env.SIESA_ESTANDAR_URL || "https://servicios.siesacloud.com/api/siesa/v3/ejecutarconsultaestandar",
+    descripcion, `numPag=1|tamPag=${FILAS_PAGINA}`, parametros));
+
+  /**
+   * ICO que SIESA guardó en cada precio: `{ "P01/P6": 3053 }`. null = el precio
+   * quedó sin impuesto. La llave que falta = no apareció entre lo más reciente.
+   */
+  async function leerIcoLista(item, fechaActivacion, llaves) {
+    const base = env.SIESA_CONNEKTA_URL || "https://servicios.siesacloud.com/api/connekta/v3/ejecutarconsulta";
+    const icos = {};
+    for (let pagina = 1; pagina <= PAGINAS_ICO; pagina++) {
+      const filas = await conReintento(() => pedir(base, "merkahorro__precios_ico", `numPag=${pagina}|tamPag=${FILAS_ICO}`));
+      for (const f of filas) {
+        if (Number(f.Item) !== Number(item) || texto(f.FechaActivacion).slice(0, 10) !== fechaActivacion) continue;
+        const llave = `${texto(f.Lista)}/${texto(f.UM).toUpperCase()}`;
+        // Un precio puede tener otros impuestos además del ICO: cada uno es una fila.
+        if (texto(f.Impuesto) === "ICO") icos[llave] = Number(f.Valor);
+        else icos[llave] ??= null;
+      }
+      if (filas.length < FILAS_ICO || llaves.every((l) => l in icos)) break;
+    }
+    return icos;
   }
 
   /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */
@@ -209,5 +239,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerPreciosLista, leerUnidades, leerCostosBodega, publicar };
+  return { envioActivo, leerPreciosLista, leerIcoLista, leerUnidades, leerCostosBodega, publicar };
 }

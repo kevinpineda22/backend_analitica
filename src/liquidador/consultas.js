@@ -16,6 +16,10 @@ const MAESTRO = `
       NULLIF(BTRIM("001-GRUPO"), '') AS grupo,
       NULLIF(BTRIM("002-SUBGRUPO"), '') AS subgrupo,
       NULLIF(BTRIM("003-PROVEEDOR"), '') AS proveedor,
+      NULLIF(BTRIM("004-MARCA"), '') AS marca,
+      -- El tipo de inventario coincide con la unidad de negocio de la caja en los
+      -- 15.678 productos vendidos (2026-12-15), y lo tienen también los no vendidos.
+      CASE WHEN desctipoinventario ILIKE '%FRUVER%' THEN 'Fruver' WHEN desctipoinventario ILIKE '%CARNES%' THEN 'Carnes' ELSE 'Abarrotes' END AS negocio,
       NULLIF(BTRIM(idunimedidainv), '') AS unidad,
       BTRIM(desctipoinventario) AS tipo,
       BTRIM(indestado) = '1' AS activo,
@@ -31,23 +35,51 @@ const MAESTRO = `
   )`;
 const VENDIBLE = `activo AND tipo ILIKE 'INVENTARIO%' AND NOT almacen`;
 
-export async function consultarFiltros(pool) {
-  const { rows } = await pool.query(`WITH ${MAESTRO}
-    SELECT ARRAY_AGG(DISTINCT grupo ORDER BY grupo) FILTER (WHERE grupo IS NOT NULL) AS grupos,
-           ARRAY_AGG(DISTINCT subgrupo ORDER BY subgrupo) FILTER (WHERE subgrupo IS NOT NULL) AS subgrupos,
-           ARRAY_AGG(DISTINCT proveedor ORDER BY proveedor) FILTER (WHERE proveedor IS NOT NULL) AS proveedores
-    FROM maestro WHERE ${VENDIBLE} AND NOT descodificado`);
-  const f = rows[0] ?? {};
-  return { grupos: f.grupos ?? [], subgrupos: f.subgrupos ?? [], proveedores: f.proveedores ?? [] };
-}
-
 /** Cambio de costo que ya vale la pena mirar: último costo 2 % distinto del promedio. */
 const CAMBIO = {
   subio: `"ultimoCosto" > "costoPromedio" * 1.02`,
   bajo: `"ultimoCosto" < "costoPromedio" * 0.98`,
 };
+const condicionDe = (cambio) => (Object.hasOwn(CAMBIO, cambio) ? CAMBIO[cambio] : null);
 
-export async function consultarCatalogo(pool, filtros) {
+/** Filtros del listado: columna del maestro → nombre de su lista de opciones. */
+const DIMENSIONES = { negocio: "negocios", proveedor: "proveedores", marca: "marcas", grupo: "grupos", subgrupo: "subgrupos" };
+
+/**
+ * Opciones de cada filtro con cuántos productos tiene. Cada lista se acota con los
+ * OTROS filtros elegidos, no con el propio: así se puede cambiar de marca sin quitarla.
+ * `soloItems` limita a esos códigos.
+ */
+export async function consultarFiltros(pool, filtros = {}, soloItems = null) {
+  const valores = [];
+  const usar = (v) => `$${valores.push(v)}`;
+  const donde = [VENDIBLE, "NOT descodificado", condicionDe(filtros.cambio), soloItems && `item = ANY(${usar(soloItems)}::text[])`].filter(Boolean);
+  const elegidos = Object.keys(DIMENSIONES).filter((campo) => texto(filtros[campo]))
+    .map((campo) => ({ campo, condicion: `${campo} = ${usar(texto(filtros[campo]))}` }));
+  const opciones = Object.entries(DIMENSIONES).map(([campo, lista]) => {
+    const otros = elegidos.filter((e) => e.campo !== campo).map((e) => e.condicion);
+    return `SELECT '${lista}' AS filtro, ${campo} AS valor, COUNT(*)::int AS total FROM vendibles
+      WHERE ${[`${campo} IS NOT NULL`, ...otros].join(" AND ")} GROUP BY ${campo}`;
+  });
+  const { rows } = await pool.query(`WITH ${MAESTRO},
+    vendibles AS MATERIALIZED (SELECT ${Object.keys(DIMENSIONES).join(", ")} FROM maestro WHERE ${donde.join(" AND ")})
+    ${opciones.join(" UNION ALL ")} ORDER BY valor`, valores);
+  const salida = Object.fromEntries(Object.values(DIMENSIONES).map((lista) => [lista, []]));
+  for (const { filtro, valor, total } of rows) salida[filtro].push({ valor, total });
+  return salida;
+}
+
+/* Lo ya liquidado: hay un precio publicado después de la última compra. El costo
+   promedio tarda en alcanzar al último, así que sin esto un producto recién
+   liquidado seguiría encabezando la lista de los que subieron. */
+const LIQUIDADOS = `
+  liquidados AS (
+    SELECT item, MAX(creado_en AT TIME ZONE 'America/Bogota')::date AS dia
+    FROM liquidador.publicaciones WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item
+  )`;
+
+/** `soloItems`: códigos permitidos, en el orden en que deben salir. */
+export async function consultarCatalogo(pool, filtros, soloItems = null) {
   const valores = [];
   const usar = (v) => `$${valores.push(v)}`;
   const donde = [VENDIBLE];
@@ -60,18 +92,23 @@ export async function consultarCatalogo(pool, filtros) {
   }
   // Los descodificados solo aparecen si se los busca por nombre o código.
   if (!palabras.length) donde.push("NOT descodificado");
-  for (const campo of ["grupo", "subgrupo", "proveedor"]) {
+  for (const campo of Object.keys(DIMENSIONES)) {
     if (texto(filtros[campo])) donde.push(`${campo} = ${usar(texto(filtros[campo]))}`);
   }
-  const cambio = Object.hasOwn(CAMBIO, filtros.cambio) ? CAMBIO[filtros.cambio] : null;
+  const cambio = condicionDe(filtros.cambio);
   if (cambio) donde.push(cambio);
+  const permitidos = soloItems && usar(soloItems);
+  if (permitidos) donde.push(`item = ANY(${permitidos}::text[])`);
   const pagina = Math.min(Math.max(Math.trunc(Number(filtros.pagina)) || 1, 1), 1000);
   // Con filtro de cambio, primero lo que se compró más recientemente: es lo que hay que liquidar.
-  const orden = cambio ? "ultima_compra DESC NULLS LAST, item" : "descripcion, item";
-  const { rows } = await pool.query(`WITH ${MAESTRO}
+  const liquidado = "(dia IS NOT NULL AND dia >= COALESCE(ultima_compra, dia))";
+  const orden = permitidos ? `${liquidado}, ARRAY_POSITION(${permitidos}::text[], item)`
+    : cambio ? `${liquidado}, ultima_compra DESC NULLS LAST, item` : "descripcion, item";
+  const { rows } = await pool.query(`WITH ${MAESTRO}, ${LIQUIDADOS}
     SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado,
-           "costoPromedio", "ultimoCosto", ultima_compra::text AS "ultimaCompra"
-    FROM maestro WHERE ${donde.join(" AND ")}
+           "costoPromedio", "ultimoCosto", ultima_compra::text AS "ultimaCompra",
+           CASE WHEN ${liquidado} THEN dia::text END AS liquidado
+    FROM maestro LEFT JOIN liquidados USING (item) WHERE ${donde.join(" AND ")}
     ORDER BY ${orden}
     LIMIT ${POR_PAGINA + 1} OFFSET ${(pagina - 1) * POR_PAGINA}`, valores);
   return { items: rows.slice(0, POR_PAGINA), hayMas: rows.length > POR_PAGINA, pagina };
@@ -96,6 +133,21 @@ export async function consultarVentas(pool, items, desde) {
     WHERE mes >= $1::date AND item = ANY($2::text[])
     GROUP BY item`, [desde, items]);
   return rows;
+}
+
+/**
+ * Lo mismo para todo lo que se vende, con su grupo: de acá salen los de margen
+ * bajo. Son dos consultas a propósito: unidas en una, Postgres calcula mal
+ * cuántas filas hay y recorre una tabla entera por cada fila de la otra
+ * (más de 90 s contra 8 s por separado, medido el 2026-12-15).
+ */
+export async function consultarVentasVendibles(pool, desde) {
+  const { rows: productos } = await pool.query(`WITH ${MAESTRO} SELECT item, tipo, grupo FROM maestro WHERE ${VENDIBLE} AND NOT descodificado`);
+  const { rows: ventas } = await pool.query(`
+    SELECT item, SUM(ventas)::float8 AS ventas, SUM(costo)::float8 AS costo, SUM(impuestos)::float8 AS impuestos
+    FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual WHERE mes >= $1::date GROUP BY item`, [desde]);
+  const porItem = new Map(ventas.map((v) => [v.item, v]));
+  return productos.filter((p) => porItem.has(p.item)).map((p) => ({ ...porItem.get(p.item), ...p }));
 }
 
 export async function consultarTipos(pool, items) {
@@ -152,6 +204,12 @@ export async function consultarPolitica(pool, grupo) {
   return rows[0] ?? null;
 }
 
+/** Margen mínimo de los grupos que ya tienen regla: `{ "41-LICORES": 12 }`. */
+export async function consultarMinimos(pool) {
+  const { rows } = await pool.query("SELECT grupo, minimo::float8 FROM liquidador.politicas");
+  return Object.fromEntries(rows.map((r) => [r.grupo, r.minimo]));
+}
+
 export async function guardarPolitica(pool, grupo, p, usuario) {
   await pool.query(`
     INSERT INTO liquidador.politicas (grupo, margen, minimo, merma, redondeo, actualizado_por)
@@ -174,6 +232,22 @@ export async function listarPublicaciones(pool, { item = null } = {}) {
   const { rows } = await pool.query(`
     SELECT ${PUBLICACION} FROM liquidador.publicaciones
     WHERE $1::text IS NULL OR item = $1 ORDER BY creado_en DESC LIMIT 100`, [item]);
+  return rows;
+}
+
+/** Fechas con precios que llegaron a SIESA, de la semana pasada en adelante. */
+export async function consultarFechasDeCambio(pool, desde) {
+  const { rows } = await pool.query(`
+    SELECT fecha_activacion::text AS fecha FROM liquidador.publicaciones
+    WHERE fecha_activacion >= $1::date AND estado IN ('confirmada', 'sin_confirmar')
+    GROUP BY fecha_activacion ORDER BY fecha_activacion`, [desde]);
+  return rows.map((r) => r.fecha);
+}
+
+export async function consultarCambiosDelDia(pool, fecha) {
+  const { rows } = await pool.query(`
+    SELECT item, descripcion, lineas FROM liquidador.publicaciones
+    WHERE fecha_activacion = $1::date AND estado IN ('confirmada', 'sin_confirmar') ORDER BY creado_en`, [fecha]);
   return rows;
 }
 
