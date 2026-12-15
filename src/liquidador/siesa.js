@@ -26,6 +26,8 @@ const ESPERA_MS = 30_000;
 const FILAS_ICO = 1000;
 const PAGINAS_ICO = 3;
 const PARTES = 6;
+// Connekta admite 25 consultas simultáneas en TODA la empresa y responde 429 a las demás.
+const ESPERAS_TOPE_MS = [600, 1500, 3500];
 const DIA = 86_400_000;
 const PRIMERA_FECHA = Date.parse("2015-01-01T00:00:00Z");
 
@@ -33,6 +35,19 @@ const fechaDe = (ms) => new Date(ms).toISOString().slice(0, 10);
 const enTexto = (v) => (typeof v === "string" ? v : JSON.stringify(v ?? ""));
 
 export class ErrorSiesa extends Error {}
+
+/** Corre `tarea` sobre cada elemento, de a `limite` a la vez. */
+async function enTandas(elementos, limite, tarea) {
+  const salida = new Array(elementos.length);
+  let siguiente = 0;
+  await Promise.all(Array.from({ length: Math.min(limite, elementos.length) }, async () => {
+    while (siguiente < elementos.length) {
+      const i = siguiente++;
+      salida[i] = await tarea(elementos[i]);
+    }
+  }));
+  return salida;
+}
 
 /** Decimal de ancho fijo del conector: 15 enteros, punto y 4 decimales. */
 export function decimalSiesa(valor, nombre) {
@@ -80,7 +95,7 @@ function detalleRechazo(cuerpo) {
     : texto(e))).filter(Boolean).join(" · ").slice(0, 800) || "SIESA no dio detalle.";
 }
 
-export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
+export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, esperar = (ms) => new Promise((r) => { setTimeout(r, ms); }) } = {}) {
   const idCompania = () => env.CONNEKTA_ID_COMPANIA || "7375";
   const credenciales = () => ({ conniKey: env.CONNI_KEY || "", conniToken: env.CONNI_TOKEN || "" });
   const envioActivo = () => env.LIQUIDADOR_SIESA_ENVIO === "1";
@@ -101,7 +116,7 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return [];
     const filas = cuerpo?.detalle?.Table ?? cuerpo?.detalle?.Datos;
     if (!respuesta.ok || cuerpo?.codigo !== 0 || !Array.isArray(filas)) {
-      throw Object.assign(new ErrorSiesa(`SIESA respondió ${respuesta.status} al consultar ${descripcion}.`), { reintentable: respuesta.status === 429 || respuesta.status >= 500 });
+      throw Object.assign(new ErrorSiesa(`SIESA respondió ${respuesta.status} al consultar ${descripcion}.`), { reintentable: respuesta.status >= 500, ocupado: respuesta.status === 429 });
     }
     // Un filtro mal escrito no da error: devuelve una fila con `alerta`.
     if (filas.some((f) => f?.alerta)) throw new ErrorSiesa(`SIESA no aceptó el filtro de ${descripcion}.`);
@@ -110,11 +125,15 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
 
   async function conReintento(tarea) {
     exigirCredenciales();
-    try {
-      return await tarea();
-    } catch (error) {
-      if (!error.reintentable) throw error;
-      return tarea();
+    for (let ocupado = 0, fallas = 0; ;) {
+      try {
+        return await tarea();
+      } catch (error) {
+        if (error.ocupado && ocupado < ESPERAS_TOPE_MS.length) {
+          // Con algo de azar, para que los que esperan no vuelvan todos juntos.
+          await esperar(ESPERAS_TOPE_MS[ocupado++] * (0.7 + Math.random() * 0.6));
+        } else if (!error.reintentable || fallas++) throw error;
+      }
     }
   }
 
@@ -156,7 +175,10 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     return (await Promise.all(tramos)).flat();
   }
 
-  /** Precios de un ítem en una lista, completos. `unidades` permite cortar antes en historiales largos. */
+  /**
+   * Precios de un ítem en una lista. Con el historial corto vienen todos. Con uno largo, los
+   * recientes completos y, de cada presentación de `unidades` que no tenga uno ya rigiendo, los suyos viejos.
+   */
   async function leerPreciosLista(item, lista, { hoy, unidades = [] }) {
     const filtro = `f120_id=${item} and f126_id_lista_precio=''${lista}''`;
     let filas = await leer("API_v2_ItemsPrecios", filtro);
@@ -165,24 +187,55 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
       const reciente = Date.parse(`${hoy}T00:00:00Z`) - 120 * DIA;
       filas = await leerTramo(filtro, reciente, fin);
       const yaRigen = new Set(filas.filter((f) => texto(f.f126_fecha_activacion).slice(0, 10) <= hoy).map((f) => texto(f.f126_id_unidad_medida).toUpperCase()));
-      if (!unidades.length || unidades.some((um) => !yaRigen.has(um))) {
+      const faltan = unidades.filter((um) => !yaRigen.has(um));
+      if (!unidades.length || faltan.some((um) => !/^[A-Z0-9]+$/.test(um))) {
         filas = filas.concat(await leerTramo(filtro, PRIMERA_FECHA, reciente));
+      } else {
+        // Casi siempre es una presentación que nunca tuvo precio: una consulta vacía, no años de historial.
+        for (const um of faltan) {
+          const deUm = `${filtro} and f126_id_unidad_medida=''${um}''`;
+          const suyas = await leer("API_v2_ItemsPrecios", deUm);
+          filas = filas.concat(suyas.length < FILAS_PAGINA ? suyas : await leerTramo(deUm, PRIMERA_FECHA, reciente));
+        }
       }
     }
-    return filas.filter((f) => Number(f.f126_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item) && texto(f.f126_id_lista_precio) === lista)
-      .map((f) => {
-        const desde = texto(f.f126_fecha_activacion).slice(0, 10);
-        const precio = Number(f.f126_precio);
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !Number.isFinite(precio)) throw new ErrorSiesa("SIESA devolvió un precio sin fecha o sin valor.");
-        return {
-          um: texto(f.f126_id_unidad_medida).toUpperCase(),
-          precio,
-          desde,
-          hasta: texto(f.f126_fecha_inactivacion).slice(0, 10) || null,
-          actualizado: texto(f.f126_fecha_ts_actualizacion || f.f126_fecha_ts_creacion),
-          id: Number(f.f126_rowid) || 0,
-        };
-      });
+    return leerFilas(filas, item).filter((f) => f.lista === lista);
+  }
+
+  const leerFilas = (filas, item) => filas.filter((f) => Number(f.f126_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item))
+    .map((f) => {
+      const desde = texto(f.f126_fecha_activacion).slice(0, 10);
+      const precio = Number(f.f126_precio);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !Number.isFinite(precio)) throw new ErrorSiesa("SIESA devolvió un precio sin fecha o sin valor.");
+      return {
+        lista: texto(f.f126_id_lista_precio),
+        um: texto(f.f126_id_unidad_medida).toUpperCase(),
+        precio,
+        desde,
+        hasta: texto(f.f126_fecha_inactivacion).slice(0, 10) || null,
+        actualizado: texto(f.f126_fecha_ts_actualizacion || f.f126_fecha_ts_creacion),
+        id: Number(f.f126_rowid) || 0,
+      };
+    });
+
+  /**
+   * Precios de un ítem en varias listas: `{ P01: [...] }`. Dos de cada tres productos entran
+   * completos en una o dos consultas sin filtrar por lista (medido en 15); el resto, lista por lista.
+   */
+  async function leerPrecios(item, listas, opciones) {
+    if (listas.length > 1) {
+      const filtro = `f120_id=${item}`;
+      let partes = [await leer("API_v2_ItemsPrecios", filtro)];
+      if (partes[0].length >= FILAS_PAGINA) {
+        const corte = fechaDe(Date.parse(`${opciones.hoy}T00:00:00Z`) - 365 * DIA);
+        partes = await Promise.all(["<", ">="].map((signo) => leer("API_v2_ItemsPrecios", `${filtro} and f126_fecha_activacion${signo}''${corte}''`)));
+      }
+      if (partes.every((p) => p.length < FILAS_PAGINA)) {
+        const filas = leerFilas(partes.flat(), item);
+        return Object.fromEntries(listas.map((lista) => [lista, filas.filter((f) => f.lista === lista)]));
+      }
+    }
+    return Object.fromEntries(await enTandas(listas, 5, async (lista) => [lista, await leerPreciosLista(item, lista, opciones)]));
   }
 
   /** Presentaciones del ítem con su factor: `{ um: "P6", factor: 6 }`. */
@@ -239,5 +292,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } =
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerPreciosLista, leerIcoLista, leerUnidades, leerCostosBodega, publicar };
+  return { envioActivo, leerPrecios, leerPreciosLista, leerIcoLista, leerUnidades, leerCostosBodega, publicar };
 }

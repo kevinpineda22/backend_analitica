@@ -5,7 +5,7 @@ import { puedeVer } from "../auth/permisos.js";
 import { respuestaError } from "../http.js";
 import { ErrorCalculo } from "./calculo.js";
 import { guardarPolitica, listarPublicaciones } from "./consultas.js";
-import { ErrorSolicitud, hoyEnColombia, leerItem, leerPolitica, leerPublicacion, texto } from "./reglas.js";
+import { ErrorSolicitud, hoyEnColombia, leerItem, leerPolitica, leerPublicacion, leerTienda, SEDES, texto } from "./reglas.js";
 import { crearServicio } from "./servicio.js";
 import { crearSiesa, ErrorSiesa } from "./siesa.js";
 
@@ -47,17 +47,18 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
     if (!puedePublicar(request)) throw new ErrorSolicitud("Su usuario puede consultar, pero no cambiar precios.", 403);
   };
 
+  router.get("/tiendas", (_request, response) => response.json({ ok: true, data: SEDES.map(({ lista, nombre }) => ({ lista, nombre })) }));
   router.get("/filtros", responder("No fue posible consultar los filtros.", (r) => servicio.filtros(r.query)));
   router.get("/items", responder("No fue posible consultar el catálogo.", (r) => servicio.catalogo(r.query)));
-  router.get("/margenes", responder("No fue posible consultar los márgenes.", (r) => {
-    const items = [...new Set(texto(r.query.items).split(",").map(leerItem).filter(Boolean))].slice(0, 50);
-    if (!items.length) throw new ErrorSolicitud("Indique los productos.");
-    return servicio.margenes(items);
-  }));
+  router.get("/codigos", responder("No fue posible consultar la lista completa.", (r) => servicio.codigos(r.query)));
+  router.get("/compras", responder("No fue posible consultar las compras.", (r) => servicio.validarCompras(r.query)));
   router.get("/items/:item", responder("No fue posible consultar el producto.", async (r) => ({
     ...(await servicio.ficha(itemDe(r))), puedePublicar: puedePublicar(r),
   })));
-  router.get("/items/:item/precios", responder("No fue posible consultar los precios.", (r) => servicio.precios(itemDe(r))));
+  router.get("/items/:item/precios", responder("No fue posible consultar los precios.", (r) => {
+    const tienda = leerTienda(r.query.tienda);
+    return servicio.precios(itemDe(r), tienda ? [tienda] : undefined);
+  }));
 
   router.put("/politicas", responder("No fue posible guardar las reglas del grupo.", async (r) => {
     exigirPublicar(r);

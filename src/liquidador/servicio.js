@@ -3,44 +3,45 @@
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
-  conMargenBajo, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo, margenVendido, politicaInicial, preciosPorUnidad,
-  resumirCompra, SEDES, sumarDias, texto,
+  BODEGAS_FUERA, conMargenBajo, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo, leerTienda, ordenar, politicaDe,
+  politicaInicial, preciosPorUnidad, resultadoVendido, resumirCompra, SEDES, sumarDias, texto, validarCompra,
 } from "./reglas.js";
 import { armarPlano } from "./siesa.js";
 
 const VIGENCIA_VENTAS_MS = 10 * 60_000;
+export const POR_PAGINA = 25;
+const DIAS_VALIDACION = [1, 3, 7, 15, 30];
+// Más atrás que esto, el precio del último día vendido ya no dice qué cobra hoy la caja.
+const DIAS_PRECIO_CAJA = 14;
 const sinTabla = (error) => error?.code === "42P01" || error?.code === "3F000";
 const pesos = (n) => `$${Math.round(n).toLocaleString("es-CO")}`;
-
-/** Corre `tarea` sobre cada elemento, de a `limite` a la vez. */
-async function enTandas(elementos, limite, tarea) {
-  const salida = new Array(elementos.length);
-  let siguiente = 0;
-  await Promise.all(Array.from({ length: Math.min(limite, elementos.length) }, async () => {
-    while (siguiente < elementos.length) {
-      const i = siguiente++;
-      salida[i] = await tarea(elementos[i]);
-    }
-  }));
-  return salida;
-}
 
 export function crearServicio({ pool, siesa, ahora = () => new Date(), log = console.error }) {
   const hoy = () => hoyEnColombia(ahora());
   const inicioVentas = () => `${sumarDias(`${hoy().slice(0, 7)}-01`, -1).slice(0, 7)}-01`;
 
-  // Suma toda la venta de dos meses: se guarda un rato, los mínimos se leen siempre.
-  // Se guarda la PROMESA: el listado y los filtros la piden a la vez y se calcula una sola.
-  let ventas = null;
-  async function itemsConMargenBajo() {
-    if (!ventas || ahora() - ventas.leidas > VIGENCIA_VENTAS_MS) {
-      const propia = { filas: bd.consultarVentasVendibles(pool, inicioVentas()), leidas: ahora() };
-      ventas = propia;
-      propia.filas.catch(() => { if (ventas === propia) ventas = null; });
-    }
-    return conMargenBajo(await ventas.filas, await bd.consultarMinimos(pool));
+  const bodegasDe = (tienda) => SEDES.filter((s) => !tienda || s.lista === tienda).map((s) => s.bodega);
+
+  // Suma toda la venta de dos meses: se guarda un rato por tienda. Se guarda la PROMESA:
+  // el listado y los filtros la piden a la vez y se calcula una sola.
+  const ventas = new Map();
+  function ventasDe(tienda) {
+    const guardada = ventas.get(tienda);
+    if (guardada && ahora() - guardada.leidas <= VIGENCIA_VENTAS_MS) return guardada.porItem;
+    const porItem = bd.consultarVentas(pool, bodegasDe(tienda), inicioVentas()).then((filas) => new Map(filas.map((v) => [v.item, v])));
+    const propia = { porItem, leidas: ahora() };
+    ventas.set(tienda, propia);
+    porItem.catch(() => { if (ventas.get(tienda) === propia) ventas.delete(tienda); });
+    return porItem;
   }
-  const soloItemsDe = (filtros) => (filtros.cambio === "margen" ? itemsConMargenBajo() : null);
+
+  /** Códigos a los que se limita el listado, o null. Una tienda limita a lo que ella vende. */
+  async function itemsPermitidos(pedido) {
+    const tienda = leerTienda(pedido.tienda);
+    if (pedido.cambio !== "margen") return tienda && !texto(pedido.q) ? [...(await ventasDe(tienda)).keys()] : null;
+    const [vendibles, vendido, politicas] = await Promise.all([bd.consultarVendibles(pool), ventasDe(tienda), bd.consultarPoliticas(pool)]);
+    return vendibles.filter((p) => conMargenBajo(resultadoVendido(vendido.get(p.item), ivaDelTipo(p.tipo))?.margen, p.grupo, politicas)).map((p) => p.item);
+  }
 
   async function exigirItem(item) {
     const producto = await bd.consultarItem(pool, item);
@@ -66,23 +67,54 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return ico;
   }
 
-  const filtros = async (pedido) => bd.consultarFiltros(pool, pedido, await soloItemsDe(pedido));
+  const filtros = async (pedido) => bd.consultarFiltros(pool, pedido, await itemsPermitidos(pedido));
 
-  async function catalogo(pedido) {
-    const datos = await bd.consultarCatalogo(pool, pedido, await soloItemsDe(pedido));
-    return { ...datos, items: datos.items.map(({ tipo, ...i }) => ({ ...i, iva: ivaDelTipo(tipo) })) };
+  /** Todo lo que cumple los filtros, con su margen y contribución de caja, en el orden pedido. */
+  async function listar(pedido) {
+    const tienda = leerTienda(pedido.tienda);
+    const [filas, vendido, politicas] = await Promise.all([
+      bd.consultarCatalogo(pool, pedido), ventasDe(tienda), pedido.cambio === "margen" ? bd.consultarPoliticas(pool) : null]);
+    const productos = filas.map(({ tipo, ...p }) => {
+      const iva = ivaDelTipo(tipo);
+      return { ...p, iva, margen: null, contribucion: null, ...resultadoVendido(vendido.get(p.item), iva) };
+    }).filter((p) => (!politicas || conMargenBajo(p.margen, p.grupo, politicas))
+      // Quien busca un producto por nombre lo encuentra aunque la tienda no lo haya vendido.
+      && (!tienda || texto(pedido.q) || vendido.has(p.item)));
+    return ordenar(productos, pedido.orden);
   }
 
-  /** Margen real de lo vendido en el mes y el anterior, por ítem. */
-  async function margenes(items) {
-    const inicio = inicioVentas();
-    const tipos = new Map((await bd.consultarTipos(pool, items)).map((t) => [t.item, ivaDelTipo(t.tipo)]));
-    const salida = {};
-    for (const v of await bd.consultarVentas(pool, items, inicio)) {
-      const margen = margenVendido(v, tipos.get(v.item));
-      if (margen != null) salida[v.item] = margen;
-    }
-    return { desde: inicio, margenes: salida };
+  async function catalogo(pedido) {
+    const productos = await listar(pedido);
+    const pagina = Math.min(Math.max(Math.trunc(Number(pedido.pagina)) || 1, 1), 1000);
+    return {
+      items: productos.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA),
+      total: productos.length, hayMas: productos.length > pagina * POR_PAGINA, pagina,
+    };
+  }
+
+  /** Los códigos de la lista completa, para liquidarla entera. */
+  const codigos = async (pedido) => ({ items: (await listar(pedido)).map((p) => p.item) });
+
+  /** La última compra de cada producto, frente al precio que hoy cobra la caja. */
+  async function validarCompras(pedido) {
+    const tienda = leerTienda(pedido.tienda);
+    const dias = DIAS_VALIDACION.includes(Number(pedido.dias)) ? Number(pedido.dias) : 7;
+    const [compras, cajas, politicas] = await Promise.all([
+      bd.consultarComprasRecientes(pool, sumarDias(hoy(), 1 - dias), BODEGAS_FUERA),
+      bd.consultarUltimaVenta(pool, bodegasDe(tienda), sumarDias(hoy(), -DIAS_PRECIO_CAJA)),
+      bd.consultarPoliticas(pool)]);
+    const porItem = new Map(cajas.map((v) => [v.item, v]));
+    return { dias, compras: compras.map((c) => {
+      const { costo, ico, ...compra } = resumirCompra(c);
+      const iva = ivaDelTipo(c.tipo);
+      const politica = politicaDe(politicas, c.grupo);
+      const venta = porItem.get(c.item);
+      return {
+        item: c.item, descripcion: c.descripcion, grupo: c.grupo, negocio: c.negocio, liquidado: c.liquidado, costoPromedio: c.costoPromedio,
+        fecha: compra.fecha, documento: compra.documento, proveedor: compra.proveedor, costo, iva, ico, minimo: politica.minimo, merma: politica.merma,
+        fechaVenta: venta?.fecha ?? null, ...validarCompra({ costo, venta, iva, politica }),
+      };
+    }).sort((a, b) => (a.margen == null) - (b.margen == null) || a.margen - b.margen) };
   }
 
   async function ficha(item) {
@@ -114,12 +146,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const unidades = await siesa.leerUnidades(item);
     if (!unidades.length) throw new ErrorSolicitud("SIESA no tiene presentaciones para este producto.", 404);
     const nombres = unidades.map((u) => u.um);
-    const [filas, bodegas] = await Promise.all([
-      enTandas(listas, 5, async (lista) => [lista, await siesa.leerPreciosLista(item, lista, { hoy: dia, unidades: nombres })]),
+    const [porLista, bodegas] = await Promise.all([
+      siesa.leerPrecios(item, listas, { hoy: dia, unidades: nombres }),
       // El costo por bodega es informativo: si falla, no tumba los precios.
       siesa.leerCostosBodega(item).catch((error) => { log("[liquidador] costo por bodega:", error.message); return null; }),
     ]);
-    const porLista = Object.fromEntries(filas);
     return {
       hoy: dia,
       unidades,
@@ -136,7 +167,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   /** Relee SIESA y dice qué renglones NO quedaron como se mandaron. */
   async function comprobar({ item, fechaActivacion, lineas }) {
     const listas = [...new Set(lineas.map((l) => l.lista))];
-    const filas = Object.fromEntries(await enTandas(listas, 5, async (lista) => [lista, await siesa.leerPreciosLista(item, lista, { hoy: hoy() })]));
+    const filas = await siesa.leerPrecios(item, listas, { hoy: hoy() });
     return lineas.filter((l) => !filas[l.lista].some((f) => f.um === l.um && f.desde === fechaActivacion && Math.abs(f.precio - l.precio) < 0.01));
   }
 
@@ -253,5 +284,5 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return { fechas, fecha, tiendas: fecha ? etiquetasPorTienda(await bd.consultarCambiosDelDia(pool, fecha)) : [] };
   }
 
-  return { filtros, catalogo, margenes, ficha, precios, publicar, verificar, etiquetas };
+  return { filtros, catalogo, codigos, validarCompras, ficha, precios, publicar, verificar, etiquetas };
 }

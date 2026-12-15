@@ -1,9 +1,14 @@
 /* Reglas del liquidador sin base de datos ni red, para probarlas solas. */
 
-/** Tiendas con caja: la lista que cobra y su bodega (medido en ventas_pdv_detalle, 2026-12-15). */
+import { costoConMerma } from "./calculo.js";
+
+/**
+ * Tiendas que se liquidan acá: la lista que cobra y su bodega (medido en ventas_pdv_detalle,
+ * 2026-12-15). Villahermosa (lista P02, bodega 00201) tiene caja, pero Compras pidió
+ * dejarla fuera: ni se le leen ni se le publican precios, y no cuenta en el margen.
+ */
 export const SEDES = Object.freeze([
   { lista: "P01", bodega: "PV001", nombre: "Copacabana Principal" },
-  { lista: "P02", bodega: "00201", nombre: "Villahermosa" },
   { lista: "P03", bodega: "00301", nombre: "Girardota Parque" },
   { lista: "P04", bodega: "00401", nombre: "Girardota Llano" },
   { lista: "P05", bodega: "00501", nombre: "Carnes Barbosa" },
@@ -13,6 +18,8 @@ export const SEDES = Object.freeze([
   { lista: "P11", bodega: "01101", nombre: "Carnes López" },
   { lista: "P12", bodega: "01201", nombre: "Machado" },
 ]);
+
+export const BODEGAS_FUERA = Object.freeze(["00201"]);
 
 /** Reglas de arranque (las de Kevin, con el redondeo a $50 que ya usan los precios). Sin aprobar por compras. */
 const POLITICA_FRUVER = { margen: 30, minimo: 18, merma: 10, redondeo: 50 };
@@ -27,6 +34,14 @@ export function politicaInicial(grupo) {
 }
 
 export const texto = (valor) => String(valor ?? "").trim();
+
+/** Tienda pedida, o null si son todas. */
+export function leerTienda(valor) {
+  const lista = texto(valor);
+  if (!lista) return null;
+  if (!SEDES.some((s) => s.lista === lista)) throw new ErrorSolicitud("La tienda no es válida.");
+  return lista;
+}
 
 /** El conector admite 7 dígitos de ítem. Sin ceros a la izquierda, como en las ventas. */
 export function leerItem(valor) {
@@ -101,28 +116,61 @@ export function resumirCompra(c) {
 }
 
 /**
- * Margen de lo vendido en caja, o null si no se puede saber. `impuestos` junta
- * IVA e ICO; el ICO es parte de la venta porque el costo también lo trae.
+ * Venta sin IVA, o null si no se puede saber. `impuestos` junta IVA e ICO; el
+ * ICO es parte de la venta porque el costo también lo trae.
  */
-export function margenVendido({ ventas, costo, impuestos }, iva) {
-  if (!(ventas > 0) || !(costo > 0) || iva == null) return null;
+function ventaNeta({ ventas, impuestos }, iva) {
+  if (!(ventas > 0) || iva == null) return null;
   const ico = impuestos - ventas * (iva / 100);
   // Menos del 1 % es redondeo de caja, no impuesto al consumo.
-  const sinIva = ventas + (ico > ventas * 0.01 ? ico : 0);
-  return Math.round(((sinIva - costo) / sinIva) * 10000) / 100;
+  return ventas + (ico > ventas * 0.01 ? ico : 0);
+}
+const aDos = (n) => Math.round(n * 100) / 100;
+
+/** Margen (%) y contribución (pesos) de lo vendido en caja, o null si no se pueden saber. */
+export function resultadoVendido(venta, iva) {
+  const neta = venta ? ventaNeta(venta, iva) : null;
+  if (neta == null || !(venta.costo > 0)) return null;
+  return { margen: aDos(((neta - venta.costo) / neta) * 100), contribucion: Math.round(neta - venta.costo) };
+}
+
+/** Regla de un grupo: la guardada o la de arranque. */
+export const politicaDe = (politicas, grupo) => politicas[grupo] ?? politicaInicial(grupo);
+
+/** ¿Se está vendiendo por debajo del margen mínimo de su grupo? */
+export const conMargenBajo = (margen, grupo, politicas) => margen != null && margen < politicaDe(politicas, grupo).minimo;
+
+/** Órdenes del listado. Sin dato va al final en los dos sentidos. */
+const ORDENES = { margen: (p) => p.margen, contribucion: (p) => p.contribucion, fecha: (p) => p.ultimaCompra };
+
+/** `orden`: "margen", "contribucion" o "fecha"; con "-" adelante, de mayor a menor. Lo ya liquidado cierra la lista. */
+export function ordenar(productos, orden) {
+  const [, signo, campo] = /^(-?)(\w+)$/.exec(texto(orden)) ?? [];
+  const leer = Object.hasOwn(ORDENES, campo ?? "") ? ORDENES[campo] : ORDENES.margen;
+  const sentido = signo ? -1 : 1;
+  return [...productos].sort((a, b) => {
+    if (Boolean(a.liquidado) !== Boolean(b.liquidado)) return a.liquidado ? 1 : -1;
+    const [x, y] = [leer(a), leer(b)];
+    if (x == null || y == null) return (x == null) - (y == null) || a.descripcion.localeCompare(b.descripcion, "es");
+    return (x < y ? -1 : x > y ? 1 : 0) * sentido || a.descripcion.localeCompare(b.descripcion, "es");
+  });
 }
 
 /**
- * Códigos que se venden por debajo del margen mínimo de su grupo. Primero donde
- * más plata falta para llegar al mínimo: 2 puntos en un producto que vende
- * millones pesan más que 20 en uno que casi no sale.
+ * ¿El precio que hoy cobra la caja aguanta el costo de esta compra? `venta` es
+ * la del último día que se vendió. El costo lleva la merma del grupo, igual que
+ * al liquidar: lo que acá no cumple, en el lote pide precio nuevo.
  */
-export function conMargenBajo(ventas, minimos) {
-  return ventas.map((v) => {
-    const margen = margenVendido(v, ivaDelTipo(v.tipo));
-    const minimo = minimos[v.grupo] ?? politicaInicial(v.grupo).minimo;
-    return { item: v.item, falta: margen == null ? 0 : (minimo - margen) * v.ventas };
-  }).filter((v) => v.falta > 0).sort((a, b) => b.falta - a.falta).map((v) => v.item);
+export function validarCompra({ costo, venta, iva, politica }) {
+  const neta = venta && venta.unidades > 0 ? ventaNeta(venta, iva) : null;
+  if (neta == null) return { estado: "sin_venta", precio: null, margen: null, contribucion: null };
+  const unidad = neta / venta.unidades;
+  const contribucion = unidad - costoConMerma(costo, politica.merma);
+  const margen = aDos((contribucion / unidad) * 100);
+  return {
+    estado: contribucion < 0 ? "perdida" : margen < politica.minimo ? "bajo" : "cumple",
+    precio: Math.round((venta.ventas + venta.impuestos) / venta.unidades), margen, contribucion: aDos(contribucion),
+  };
 }
 
 /** Etiquetas que cada tienda debe cambiar. Si un precio se publicó dos veces para el mismo día, vale el último. */

@@ -3,7 +3,6 @@
 import { texto } from "./reglas.js";
 
 const ESQUEMA = "merkahorro_siesa";
-export const POR_PAGINA = 25;
 
 /* `dimitems` guarda una fila por REFERENCIA y quedan vivas las viejas: 27.641
    filas para 23.714 ítems, 724 con costos distintos entre sí (2026-12-15). Se
@@ -78,8 +77,8 @@ const LIQUIDADOS = `
     FROM liquidador.publicaciones WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item
   )`;
 
-/** `soloItems`: códigos permitidos, en el orden en que deben salir. */
-export async function consultarCatalogo(pool, filtros, soloItems = null) {
+/** Todos los productos que cumplen los filtros. El orden, el margen y la página los pone el servicio. */
+export async function consultarCatalogo(pool, filtros) {
   const valores = [];
   const usar = (v) => `$${valores.push(v)}`;
   const donde = [VENDIBLE];
@@ -97,21 +96,12 @@ export async function consultarCatalogo(pool, filtros, soloItems = null) {
   }
   const cambio = condicionDe(filtros.cambio);
   if (cambio) donde.push(cambio);
-  const permitidos = soloItems && usar(soloItems);
-  if (permitidos) donde.push(`item = ANY(${permitidos}::text[])`);
-  const pagina = Math.min(Math.max(Math.trunc(Number(filtros.pagina)) || 1, 1), 1000);
-  // Con filtro de cambio, primero lo que se compró más recientemente: es lo que hay que liquidar.
-  const liquidado = "(dia IS NOT NULL AND dia >= COALESCE(ultima_compra, dia))";
-  const orden = permitidos ? `${liquidado}, ARRAY_POSITION(${permitidos}::text[], item)`
-    : cambio ? `${liquidado}, ultima_compra DESC NULLS LAST, item` : "descripcion, item";
   const { rows } = await pool.query(`WITH ${MAESTRO}, ${LIQUIDADOS}
     SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado,
            "costoPromedio", "ultimoCosto", ultima_compra::text AS "ultimaCompra",
-           CASE WHEN ${liquidado} THEN dia::text END AS liquidado
-    FROM maestro LEFT JOIN liquidados USING (item) WHERE ${donde.join(" AND ")}
-    ORDER BY ${orden}
-    LIMIT ${POR_PAGINA + 1} OFFSET ${(pagina - 1) * POR_PAGINA}`, valores);
-  return { items: rows.slice(0, POR_PAGINA), hayMas: rows.length > POR_PAGINA, pagina };
+           CASE WHEN dia >= COALESCE(ultima_compra, dia) THEN dia::text END AS liquidado
+    FROM maestro LEFT JOIN liquidados USING (item) WHERE ${donde.join(" AND ")}`, valores);
+  return rows;
 }
 
 export async function consultarItem(pool, item) {
@@ -123,45 +113,66 @@ export async function consultarItem(pool, item) {
 }
 
 /**
- * Venta de este mes y el anterior, para el margen real. `impuestos` junta IVA e
- * ICO; el ICO se separa en la respuesta con la tasa de IVA del ítem.
+ * Venta por producto desde `desde` (primer día de un mes) en esas bodegas. Va
+ * SIN unir con el maestro a propósito: unidas en una consulta, Postgres calcula
+ * mal cuántas filas hay y recorre una tabla entera por cada fila de la otra
+ * (más de 90 s contra 2 s por separado, medido el 2026-12-15).
  */
-export async function consultarVentas(pool, items, desde) {
+export async function consultarVentas(pool, bodegas, desde) {
   const { rows } = await pool.query(`
     SELECT item, SUM(ventas)::float8 AS ventas, SUM(costo)::float8 AS costo, SUM(impuestos)::float8 AS impuestos
     FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual
-    WHERE mes >= $1::date AND item = ANY($2::text[])
-    GROUP BY item`, [desde, items]);
+    WHERE mes >= $1::date AND bodega = ANY($2::text[]) GROUP BY item`, [desde, bodegas]);
   return rows;
 }
 
-/**
- * Lo mismo para todo lo que se vende, con su grupo: de acá salen los de margen
- * bajo. Son dos consultas a propósito: unidas en una, Postgres calcula mal
- * cuántas filas hay y recorre una tabla entera por cada fila de la otra
- * (más de 90 s contra 8 s por separado, medido el 2026-12-15).
- */
-export async function consultarVentasVendibles(pool, desde) {
-  const { rows: productos } = await pool.query(`WITH ${MAESTRO} SELECT item, tipo, grupo FROM maestro WHERE ${VENDIBLE} AND NOT descodificado`);
-  const { rows: ventas } = await pool.query(`
-    SELECT item, SUM(ventas)::float8 AS ventas, SUM(costo)::float8 AS costo, SUM(impuestos)::float8 AS impuestos
-    FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual WHERE mes >= $1::date GROUP BY item`, [desde]);
-  const porItem = new Map(ventas.map((v) => [v.item, v]));
-  return productos.filter((p) => porItem.has(p.item)).map((p) => ({ ...porItem.get(p.item), ...p }));
+/** Venta del último día que se vendió cada producto: lo más cercano al precio que cobra hoy la caja. */
+export async function consultarUltimaVenta(pool, bodegas, desde) {
+  const { rows } = await pool.query(`
+    SELECT DISTINCT ON (item) item, fecha::date::text AS fecha, SUM(ventas)::float8 AS ventas, SUM(impuestos)::float8 AS impuestos,
+           SUM(unidades)::float8 AS unidades
+    FROM ${ESQUEMA}.ventas_pdv_resumen_item_diario
+    WHERE fecha >= $1::date AND bodega = ANY($2::text[])
+    GROUP BY item, fecha HAVING SUM(unidades) > 0 AND SUM(ventas) > 0
+    ORDER BY item, fecha DESC`, [desde, bodegas]);
+  return rows;
 }
 
-export async function consultarTipos(pool, items) {
-  const { rows } = await pool.query(`WITH ${MAESTRO} SELECT item, tipo FROM maestro WHERE item = ANY($1::text[])`, [items]);
+export async function consultarVendibles(pool) {
+  const { rows } = await pool.query(`WITH ${MAESTRO} SELECT item, tipo, grupo FROM maestro WHERE ${VENDIBLE} AND NOT descodificado`);
+  return rows;
+}
+
+/** Costo por renglón de una compra. Los valores en pesos sin IVA; ICO, IBUA e IPCU hacen parte del costo. */
+const COMPRA = `fecha::date::text AS fecha, documento, BTRIM(razon_social_proveedor) AS proveedor, BTRIM(um) AS um,
+           cantidad::float8 AS cantidad, valor_bruto_local::float8 AS bruto, COALESCE(valor_dsctos_local, 0)::float8 AS descuentos,
+           COALESCE(vlr_imp_ico, 0)::float8 AS ico,
+           (COALESCE(vlr_imp_ibuaa, 0) + COALESCE(vlr_imp_ipcu, 0))::float8 AS otros`;
+
+/**
+ * La última compra de cada producto desde `desde`, con su ficha del maestro. Entran las
+ * facturas (CEA) y los documentos soporte (DSE), que es como llega buena parte del Fruver.
+ */
+export async function consultarComprasRecientes(pool, desde, bodegasFuera) {
+  const { rows } = await pool.query(`WITH ${MAESTRO}, ${LIQUIDADOS},
+    recientes AS MATERIALIZED (
+      SELECT DISTINCT ON (item) item::text AS item, ${COMPRA}
+      FROM ${ESQUEMA}.compras
+      WHERE fecha >= $1::date AND LEFT(UPPER(documento), 3) IN ('CEA', 'DSE') AND estado <> 'Anulado'
+        AND cantidad > 0 AND valor_bruto_local > 0 AND BTRIM(bodega) <> ALL($2::text[])
+      ORDER BY item, fecha DESC, id DESC
+    )
+    SELECT r.*, m.descripcion, m.grupo, m.negocio, m.tipo, m."costoPromedio",
+           CASE WHEN l.dia >= r.fecha::date THEN l.dia::text END AS liquidado
+    FROM recientes r JOIN maestro m USING (item) LEFT JOIN liquidados l USING (item)
+    WHERE ${VENDIBLE}`, [desde, bodegasFuera]);
   return rows;
 }
 
 /** Últimas entradas de almacén. Sin anuladas ni bonificadas (bruto 0: no dicen el costo). */
 export async function consultarCompras(pool, item) {
   const { rows } = await pool.query(`
-    SELECT fecha::date::text AS fecha, documento, BTRIM(razon_social_proveedor) AS proveedor, BTRIM(um) AS um,
-           cantidad::float8 AS cantidad, valor_bruto_local::float8 AS bruto, COALESCE(valor_dsctos_local, 0)::float8 AS descuentos,
-           COALESCE(vlr_imp_ico, 0)::float8 AS ico,
-           (COALESCE(vlr_imp_ibuaa, 0) + COALESCE(vlr_imp_ipcu, 0))::float8 AS otros
+    SELECT ${COMPRA}
     FROM ${ESQUEMA}.compras
     WHERE item = $1::int AND UPPER(documento) LIKE 'CEA%' AND estado <> 'Anulado'
       AND cantidad > 0 AND valor_bruto_local > 0 AND fecha >= now() - interval '12 months'
@@ -204,10 +215,10 @@ export async function consultarPolitica(pool, grupo) {
   return rows[0] ?? null;
 }
 
-/** Margen mínimo de los grupos que ya tienen regla: `{ "41-LICORES": 12 }`. */
-export async function consultarMinimos(pool) {
-  const { rows } = await pool.query("SELECT grupo, minimo::float8 FROM liquidador.politicas");
-  return Object.fromEntries(rows.map((r) => [r.grupo, r.minimo]));
+/** Reglas guardadas por grupo: `{ "41-LICORES": { minimo: 12, merma: 0 } }`. */
+export async function consultarPoliticas(pool) {
+  const { rows } = await pool.query("SELECT grupo, minimo::float8, merma::float8 FROM liquidador.politicas");
+  return Object.fromEntries(rows.map(({ grupo, ...regla }) => [grupo, regla]));
 }
 
 export async function guardarPolitica(pool, grupo, p, usuario) {
@@ -231,7 +242,7 @@ export async function consultarPublicacion(pool, id) {
 export async function listarPublicaciones(pool, { item = null } = {}) {
   const { rows } = await pool.query(`
     SELECT ${PUBLICACION} FROM liquidador.publicaciones
-    WHERE $1::text IS NULL OR item = $1 ORDER BY creado_en DESC LIMIT 100`, [item]);
+    WHERE $1::text IS NULL OR item = $1 ORDER BY creado_en DESC LIMIT 500`, [item]);
   return rows;
 }
 
