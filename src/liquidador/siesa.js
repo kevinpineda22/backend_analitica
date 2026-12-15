@@ -1,0 +1,213 @@
+/* =============================================================================
+   SIESA para el liquidador: leer precios, costos y presentaciones, y publicar.
+
+   LEER PRECIOS SIN PAGINAR. `API_v2_ItemsPrecios` trae TODO el historial y no
+   tiene orden estable: entre página y página repite filas y se saltea otras.
+   Medido el 2026-12-15 con la Pilsen 330 (ítem 2582): 531 filas, 455 distintas,
+   y en P01 salía vigente el precio de 2022 ($2.500) cuando la caja cobra $3.200.
+   Por eso se pide una lista a la vez, y si el resultado llena la página se parte
+   por fechas hasta que cada pedazo entre entero en UNA página.
+
+   Los textos del filtro van con comillas simples DOBLES: ''P01''.
+
+   PUBLICAR: un solo POST al conector PRECIOS_ICO_MERKAHORRO (265127), sin
+   reintento interno. Está APAGADO salvo que LIQUIDADOR_SIESA_ENVIO=1: apagado,
+   se arma y se guarda todo, pero no se llama a SIESA.
+   ============================================================================= */
+
+import { texto } from "./reglas.js";
+
+const FILAS_PAGINA = 100;
+const ESPERA_MS = 30_000;
+const PARTES = 6;
+const DIA = 86_400_000;
+const PRIMERA_FECHA = Date.parse("2015-01-01T00:00:00Z");
+
+const fechaDe = (ms) => new Date(ms).toISOString().slice(0, 10);
+const enTexto = (v) => (typeof v === "string" ? v : JSON.stringify(v ?? ""));
+
+export class ErrorSiesa extends Error {}
+
+/** Decimal de ancho fijo del conector: 15 enteros, punto y 4 decimales. */
+export function decimalSiesa(valor, nombre) {
+  if (typeof valor !== "number" || !Number.isFinite(valor) || valor < 0 || valor >= 1e15) throw new RangeError(`${nombre}: valor fuera de rango.`);
+  return valor.toFixed(4).padStart(20, "0");
+}
+
+/**
+ * El cuerpo del conector. El ICO viaja en CADA cambio: la fecha de activación es
+ * parte de la llave, así que el de la fecha anterior no acompaña al precio nuevo.
+ * La sección de impuestos se omite si no hay ninguno: los conectores de SIESA
+ * rechazan las secciones vacías y los impuestos en cero.
+ */
+export function armarPlano({ item, fechaActivacion, lineas }) {
+  if (!lineas.length) throw new RangeError("No hay precios para enviar.");
+  const fecha = fechaActivacion.replaceAll("-", "");
+  const plano = {
+    Precios: lineas.map((l) => ({
+      "COD LISTA DE PRECIOS": l.lista,
+      "COD ITEM": item,
+      "FECHA ACTIVACION AAAAMMDD": fecha,
+      "U.M.": l.um,
+      PRECIO: decimalSiesa(l.precio, "PRECIO"),
+    })),
+  };
+  const conIco = lineas.filter((l) => l.ico > 0);
+  if (conIco.length) {
+    plano["Impuestos en valor"] = conIco.map((l) => ({
+      COD_LISTA_PRECIOS: l.lista,
+      COD_ITEM: item,
+      "FECHA_ACTIVACION AAAAMMDD": fecha,
+      COD_UN_MEDIDA: l.um,
+      VALOR_ICO: decimalSiesa(l.ico, "VALOR_ICO"),
+    }));
+  }
+  return plano;
+}
+
+/** El conector responde 200 aunque rechace: manda el cuerpo. */
+function detalleRechazo(cuerpo) {
+  const errores = cuerpo.Errores ?? cuerpo.errores ?? cuerpo.detalle ?? cuerpo.mensaje;
+  const renglones = Array.isArray(errores) ? errores : [errores];
+  return renglones.map((e) => (e && typeof e === "object"
+    ? [texto(e.f_valor), texto(e.f_detalle)].filter(Boolean).join(": ") || JSON.stringify(e)
+    : texto(e))).filter(Boolean).join(" · ").slice(0, 800) || "SIESA no dio detalle.";
+}
+
+export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const idCompania = () => env.CONNEKTA_ID_COMPANIA || "7375";
+  const credenciales = () => ({ conniKey: env.CONNI_KEY || "", conniToken: env.CONNI_TOKEN || "" });
+  const envioActivo = () => env.LIQUIDADOR_SIESA_ENVIO === "1";
+
+  function exigirCredenciales() {
+    if (!env.CONNI_KEY || !env.CONNI_TOKEN) throw new ErrorSiesa("El servidor no tiene configurado el acceso a SIESA.");
+  }
+
+  async function leerUnaVez(descripcion, parametros) {
+    const base = env.SIESA_ESTANDAR_URL || "https://servicios.siesacloud.com/api/siesa/v3/ejecutarconsultaestandar";
+    const query = new URLSearchParams({ idCompania: idCompania(), descripcion, paginacion: `numPag=1|tamPag=${FILAS_PAGINA}`, parametros });
+    let respuesta;
+    try {
+      respuesta = await fetchImpl(`${base}?${query}`, { headers: credenciales(), signal: AbortSignal.timeout(ESPERA_MS) });
+    } catch (error) {
+      throw Object.assign(new ErrorSiesa("SIESA no respondió a tiempo."), { cause: error, reintentable: true });
+    }
+    const cuerpo = await respuesta.json().catch(() => null);
+    if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return [];
+    const filas = cuerpo?.detalle?.Table ?? cuerpo?.detalle?.Datos;
+    if (!respuesta.ok || cuerpo?.codigo !== 0 || !Array.isArray(filas)) {
+      throw Object.assign(new ErrorSiesa(`SIESA respondió ${respuesta.status} al consultar ${descripcion}.`), { reintentable: respuesta.status === 429 || respuesta.status >= 500 });
+    }
+    // Un filtro mal escrito no da error: devuelve una fila con `alerta`.
+    if (filas.some((f) => f?.alerta)) throw new ErrorSiesa(`SIESA no aceptó el filtro de ${descripcion}.`);
+    return filas;
+  }
+
+  async function leer(descripcion, parametros) {
+    exigirCredenciales();
+    try {
+      return await leerUnaVez(descripcion, parametros);
+    } catch (error) {
+      if (!error.reintentable) throw error;
+      return leerUnaVez(descripcion, parametros);
+    }
+  }
+
+  /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */
+  async function leerTramo(filtro, desde, hasta) {
+    const filas = await leer("API_v2_ItemsPrecios",
+      `${filtro} and f126_fecha_activacion>=''${fechaDe(desde)}'' and f126_fecha_activacion<''${fechaDe(hasta)}''`);
+    if (filas.length < FILAS_PAGINA) return filas;
+    const dias = Math.round((hasta - desde) / DIA);
+    if (dias <= 1) throw new ErrorSiesa("SIESA tiene demasiados precios en un mismo día para este producto.");
+    const paso = Math.max(1, Math.ceil(dias / PARTES)) * DIA;
+    const tramos = [];
+    for (let d = desde; d < hasta; d += paso) tramos.push(leerTramo(filtro, d, Math.min(d + paso, hasta)));
+    return (await Promise.all(tramos)).flat();
+  }
+
+  /** Precios de un ítem en una lista, completos. `unidades` permite cortar antes en historiales largos. */
+  async function leerPreciosLista(item, lista, { hoy, unidades = [] }) {
+    const filtro = `f120_id=${item} and f126_id_lista_precio=''${lista}''`;
+    let filas = await leer("API_v2_ItemsPrecios", filtro);
+    if (filas.length >= FILAS_PAGINA) {
+      const fin = Date.parse(`${hoy}T00:00:00Z`) + 800 * DIA;
+      const reciente = Date.parse(`${hoy}T00:00:00Z`) - 120 * DIA;
+      filas = await leerTramo(filtro, reciente, fin);
+      const yaRigen = new Set(filas.filter((f) => texto(f.f126_fecha_activacion).slice(0, 10) <= hoy).map((f) => texto(f.f126_id_unidad_medida).toUpperCase()));
+      if (!unidades.length || unidades.some((um) => !yaRigen.has(um))) {
+        filas = filas.concat(await leerTramo(filtro, PRIMERA_FECHA, reciente));
+      }
+    }
+    return filas.filter((f) => Number(f.f126_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item) && texto(f.f126_id_lista_precio) === lista)
+      .map((f) => {
+        const desde = texto(f.f126_fecha_activacion).slice(0, 10);
+        const precio = Number(f.f126_precio);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(desde) || !Number.isFinite(precio)) throw new ErrorSiesa("SIESA devolvió un precio sin fecha o sin valor.");
+        return {
+          um: texto(f.f126_id_unidad_medida).toUpperCase(),
+          precio,
+          desde,
+          hasta: texto(f.f126_fecha_inactivacion).slice(0, 10) || null,
+          actualizado: texto(f.f126_fecha_ts_actualizacion || f.f126_fecha_ts_creacion),
+          id: Number(f.f126_rowid) || 0,
+        };
+      });
+  }
+
+  /** Presentaciones del ítem con su factor: `{ um: "P6", factor: 6 }`. */
+  async function leerUnidades(item) {
+    const filas = await leer("API_v2_ItemsUnidadesMedida", `f120_id=${item}`);
+    return filas.filter((f) => Number(f.f120_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item))
+      .map((f) => ({ um: texto(f.f122_id_unidad).toUpperCase(), factor: Number(f.f122_factor) }))
+      .filter((u) => u.um && u.factor > 0)
+      .sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um));
+  }
+
+  /** Costo promedio y existencia por bodega, en vivo (t400). */
+  async function leerCostosBodega(item) {
+    const filas = await leer("API_v2_Inventarios_InvFecha", `f120_id=${item}`);
+    if (filas.length >= FILAS_PAGINA) throw new ErrorSiesa("SIESA devolvió el inventario incompleto.");
+    const bodegas = {};
+    for (const f of filas) {
+      if (Number(f.f120_id_cia ?? 1) !== 1 || Number(f.f120_id) !== Number(item)) continue;
+      const b = (bodegas[texto(f.f150_id)] ??= { existencia: 0, costo: null });
+      const existencia = Number(f.f400_cant_existencia_1) || 0;
+      const costo = Number(f.f400_costo_prom_uni);
+      b.existencia += existencia;
+      // Sin existencia el promedio es un residuo contable (hay negativos): no se muestra como costo.
+      if (existencia > 0 && costo > 0) b.costo = costo;
+    }
+    return bodegas;
+  }
+
+  /** @returns {Promise<{resultado: "aceptado"|"rechazado"|"incierto", detalle: string|null, respuesta?: unknown}>} */
+  async function publicar(plano) {
+    if (!env.CONNI_KEY || !env.CONNI_TOKEN) return { resultado: "rechazado", detalle: "El servidor no tiene configurado el acceso a SIESA." };
+    const base = env.SIESA_IMPORTAR_URL || "https://servicios.siesacloud.com/api/siesa/v3.1/conectoresimportar";
+    const query = new URLSearchParams({
+      idCompania: idCompania(), idSistema: env.SIESA_IMPORTAR_ID_SISTEMA || "1",
+      idDocumento: "265127", nombreDocumento: "PRECIOS_ICO_MERKAHORRO",
+    });
+    let respuesta;
+    try {
+      respuesta = await fetchImpl(`${base}?${query}`, {
+        method: "POST", headers: { ...credenciales(), "Content-Type": "application/json" },
+        body: JSON.stringify(plano), signal: AbortSignal.timeout(60_000),
+      });
+    } catch (error) {
+      return { resultado: "incierto", detalle: `SIESA no respondió: ${error.message}` };
+    }
+    const cuerpo = await respuesta.json().catch(() => null);
+    if (respuesta.status >= 500 || cuerpo == null || typeof cuerpo !== "object") {
+      return { resultado: "incierto", detalle: `SIESA respondió ${respuesta.status} sin un resultado claro.`, respuesta: cuerpo };
+    }
+    const errores = cuerpo.Errores ?? cuerpo.errores;
+    if (!respuesta.ok || (cuerpo.codigo != null && Number(cuerpo.codigo) !== 0) || (Array.isArray(errores) && errores.length) || cuerpo.error) {
+      return { resultado: "rechazado", detalle: detalleRechazo(cuerpo), respuesta: cuerpo };
+    }
+    return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
+  }
+
+  return { envioActivo, leerPreciosLista, leerUnidades, leerCostosBodega, publicar };
+}

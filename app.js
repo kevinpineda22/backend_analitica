@@ -31,6 +31,7 @@ import { rutasClientes } from "./src/clientes/rutas.js";
 import { rutasDiarias } from "./src/diarias/rutas.js";
 import { rutasInventario } from "./src/inventario/rutas.js";
 import { rutasItems } from "./src/items/rutas.js";
+import { rutasLiquidador, RUTAS_LIQUIDADOR } from "./src/liquidador/rutas.js";
 import { rutasPos } from "./src/pos/rutas.js";
 
 const allowedOrigins = origenesPermitidos(process.env.POWER_BI_ALLOWED_ORIGINS);
@@ -165,6 +166,15 @@ app.use(
   "/api/analitica-inventario",
   requiereModulo("/analitica-inventarios", { modo, resolverAcceso }),
   rutasInventario(pool),
+);
+
+/* Liquidador de precios. SIEMPRE en `enforce`, aunque ANALITICA_AUTH esté en
+   `report`: acá se cambian los precios que cobra la caja. Publicar pide además
+   el permiso /liquidador-publicar (ver src/liquidador/rutas.js). */
+app.use(
+  "/api/liquidador-precios",
+  requiereModulo(RUTAS_LIQUIDADOR, { modo: "enforce", resolverAcceso }),
+  rutasLiquidador(pool),
 );
 
 app.use((_request, response) => {

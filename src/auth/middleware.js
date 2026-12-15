@@ -25,11 +25,12 @@ const RECHAZOS = {
 };
 
 /**
- * @param {string} rutaModulo Ruta del módulo en el front que habilita esta API.
+ * @param {string|string[]} rutaModulo Ruta del módulo en el front que habilita esta API. Con varias, alcanza una.
  * @param {{ modo?: string, resolverAcceso: (token: string) => Promise<object>, log?: (msg: string) => void }} deps
  */
 export function requiereModulo(rutaModulo, { modo, resolverAcceso, log = console.warn }) {
   const modoEfectivo = modoAuth(modo);
+  const rutas = [rutaModulo].flat();
 
   return async function autorizar(request, response, next) {
     if (modoEfectivo === "off") return next();
@@ -54,7 +55,7 @@ export function requiereModulo(rutaModulo, { modo, resolverAcceso, log = console
     }
 
     request.usuario = acceso;
-    if (!puedeVer(acceso, rutaModulo)) return rechazar("sin_permiso", `ruta=${rutaModulo}`);
+    if (!rutas.some((ruta) => puedeVer(acceso, ruta))) return rechazar("sin_permiso", `ruta=${rutas.join(",")}`);
     return next();
   };
 }
