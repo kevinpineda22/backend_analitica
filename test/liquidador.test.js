@@ -5,7 +5,7 @@ import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
 import { contarOpciones, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
-import { rutasLiquidador, RUTAS_LIQUIDADOR } from "../src/liquidador/rutas.js";
+import { rutasLiquidador, RUTA_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
 import { armarPlano, crearSiesa } from "../src/liquidador/siesa.js";
 
@@ -495,26 +495,28 @@ test("el lote llega armado en una sola lectura y el precio exacto se pide aparte
 });
 
 /* ── Permisos ───────────────────────────────────────────────────────────── */
-test("consultar no alcanza para publicar, y sin sesión no se ve nada", async () => {
+test("un solo permiso para consultar y publicar; sin él no se ve ni se publica nada", async () => {
   const { pool, siesa, enviados } = montar();
-  const accesos = { ver: ["/liquidador-precios"], publicar: ["/liquidador-publicar"], otro: ["/traslados"] };
+  const accesos = { si: ["/liquidador-precios"], otro: ["/traslados"] };
   const app = express();
   app.use(express.json());
-  app.use("/x", requiereModulo(RUTAS_LIQUIDADOR, { modo: "enforce", log() {}, resolverAcceso: async (t) => ({ role: "x", rutasPersonales: accesos[t], email: t }) }), rutasLiquidador(pool, { siesa }));
+  app.use("/x", requiereModulo(RUTA_LIQUIDADOR, { modo: "enforce", log() {}, resolverAcceso: async (t) => ({ role: "x", rutasPersonales: accesos[t], email: t }) }), rutasLiquidador(pool, { siesa }));
   const servidor = app.listen(0);
   try {
     const pedir = (ruta, token, opciones = {}) => fetch(`http://127.0.0.1:${servidor.address().port}/x${ruta}`, {
       ...opciones, headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) } });
     assert.equal((await pedir("/items/2582")).status, 401);
     assert.equal((await pedir("/items/2582", "otro")).status, 403);
-    const ver = await pedir("/items/2582", "ver");
+    const ver = await pedir("/items/2582", "si");
+    assert.equal(ver.status, 200);
     assert.equal(ver.headers.get("cache-control"), "no-store");
-    assert.equal((await ver.json()).data.puedePublicar, false);
-    assert.equal((await (await pedir("/items/2582", "publicar")).json()).data.puedePublicar, true);
     const cuerpo = { method: "POST", body: JSON.stringify(solicitud()) };
-    assert.equal((await pedir("/publicaciones", "ver", cuerpo)).status, 403);
-    assert.equal((await pedir("/politicas", "ver", { method: "PUT", body: "{}" })).status, 403);
+    assert.equal((await pedir("/publicaciones", null, cuerpo)).status, 401);
+    assert.equal((await pedir("/publicaciones", "otro", cuerpo)).status, 403);
+    assert.equal((await pedir("/politicas", "otro", { method: "PUT", body: "{}" })).status, 403);
     assert.equal(enviados.length, 0);
+    assert.equal((await pedir("/publicaciones", "si", cuerpo)).status, 200);
+    assert.equal(enviados.length, 1);
   } finally {
     servidor.close();
   }
