@@ -35,12 +35,39 @@ export function politicaInicial(grupo) {
 
 export const texto = (valor) => String(valor ?? "").trim();
 
-/** Tienda pedida, o null si son todas. */
-export function leerTienda(valor) {
-  const lista = texto(valor);
-  if (!lista) return null;
-  if (!SEDES.some((s) => s.lista === lista)) throw new ErrorSolicitud("La tienda no es válida.");
-  return lista;
+/** Tiendas pedidas ("P01,P03"), como sedes. Vacío = todas. */
+export function leerTiendas(valor) {
+  const listas = texto(valor).split(",").map(texto).filter(Boolean);
+  if (!listas.length) return SEDES;
+  if (listas.some((l) => !SEDES.some((s) => s.lista === l))) throw new ErrorSolicitud("La tienda no es válida.");
+  return SEDES.filter((s) => listas.includes(s.lista));
+}
+
+/** Códigos pedidos juntos ("123,456"), sin repetir. */
+export function leerItems(valor, maximo) {
+  const items = [...new Set(texto(valor).split(",").map(leerItem))];
+  if (items.includes(null)) throw new ErrorSolicitud("Hay un código de producto que no es válido.");
+  if (items.length > maximo) throw new ErrorSolicitud(`Pida hasta ${maximo} productos por vez.`);
+  return items;
+}
+
+/** Filtros del listado: campo del producto → nombre de su lista de opciones. */
+export const DIMENSIONES = Object.freeze({ negocio: "negocios", proveedor: "proveedores", marca: "marcas", grupo: "grupos", subgrupo: "subgrupos" });
+
+/** ¿Cumple los filtros elegidos? `menos` deja uno sin mirar. */
+export const cumpleFiltros = (producto, filtros, menos) => Object.keys(DIMENSIONES)
+  .every((campo) => campo === menos || !texto(filtros[campo]) || producto[campo] === texto(filtros[campo]));
+
+/**
+ * Opciones de cada filtro con cuántos productos tiene. Cada lista se acota con los
+ * OTROS filtros elegidos, no con el propio: así se puede cambiar de marca sin quitarla.
+ */
+export function contarOpciones(productos, filtros) {
+  return Object.fromEntries(Object.entries(DIMENSIONES).map(([campo, lista]) => {
+    const totales = new Map();
+    for (const p of productos) if (p[campo] != null && cumpleFiltros(p, filtros, campo)) totales.set(p[campo], (totales.get(p[campo]) ?? 0) + 1);
+    return [lista, [...totales].map(([valor, total]) => ({ valor, total })).sort((a, b) => a.valor.localeCompare(b.valor, "es"))];
+  }));
 }
 
 /** El conector admite 7 dígitos de ítem. Sin ceros a la izquierda, como en las ventas. */
@@ -122,9 +149,8 @@ export function resumirCompra(c) {
  */
 export function costoVigente(maestro, compras, viva = null) {
   const guardada = compras[0] ?? null;
-  // La consulta en vivo no trae el ICO: se usa el de la compra anterior.
   const ultima = viva && (!guardada || (viva.fecha >= guardada.fecha && viva.documento !== guardada.documento))
-    ? { ...viva, ico: guardada?.ico ?? 0 } : guardada;
+    ? viva : guardada;
   const anterior = ultima && compras.find((c) => c.fecha < ultima.fecha);
   return {
     ultimoCosto: ultima?.costo ?? maestro.ultimoCosto ?? maestro.costoPromedio ?? null,
@@ -153,7 +179,7 @@ const intentar = (cuenta) => {
   }
 };
 
-/** Qué deja hoy un producto y qué precio se le sugiere, por unidad y contra la última compra. */
+/** Qué deja hoy una presentación y qué precio se le sugiere, contra la última compra. Costo, ICO y precio van en la misma presentación. */
 export function liquidar({ ultimoCosto: costo, iva, ico, precio }, politica) {
   const hoy = precio == null ? null : intentar(() => desglosar({ precio, costo, iva, ico }));
   return {
@@ -176,25 +202,44 @@ export function agrupar(filas, llaveDe) {
 }
 
 /**
- * El precio de hoy de un producto. `ventas` es la última venta en cada tienda (va un día atrás) y
- * `cambios`, los precios que SIESA activó en los últimos días: manda el cambio si empezó a regir el día
- * de esa venta o después. Entre tiendas se toma el más bajo; `mayor` avisa si otra cobra más.
- * Sin `cambios` (null, no se leyeron) vale la venta más reciente.
+ * El precio de una presentación en una tienda. `ventas` es la última venta de cada presentación en cada
+ * tienda (va un día atrás) y `cambios`, los precios que SIESA activó en los últimos días: manda el
+ * cambio si empezó a regir el día de esa venta o después. null = no se sabe.
  */
-export function precioDeHoy({ ventas, cambios, um: unidad, listas, dia }) {
-  const ultima = ventas.reduce((a, v) => (!a || v.fecha > a.fecha ? v : a), null);
-  const um = ultima?.um ?? unidad;
-  const base = { um, fechaPrecio: ultima?.fecha ?? null, mayor: null };
-  if (!cambios) return { ...base, precio: ultima?.precio ?? null };
-  const precios = listas.flatMap(({ lista, bodega }) => {
-    const venta = ventas.find((v) => v.bodega === bodega && v.um === um);
-    const cambio = preciosPorUnidad(cambios.filter((c) => c.lista === lista), dia)[um];
-    const rige = cambio?.precio != null && (!venta || cambio.desde >= venta.fecha) ? cambio.precio : venta?.precio;
-    return rige == null ? [] : [rige];
-  });
+export function precioEnTienda({ ventas, cambios, um, dia }, { lista, bodega }) {
+  const venta = ventas.find((v) => v.bodega === bodega && v.um === um);
+  const cambio = preciosPorUnidad((cambios ?? []).filter((c) => c.lista === lista && c.um === um), dia)[um];
+  const programado = cambio?.programado ?? null;
+  if (cambio?.precio != null && (!venta || cambio.desde >= venta.fecha)) return { precio: cambio.precio, desde: cambio.desde, programado };
+  return venta || programado ? { precio: venta?.precio ?? null, desde: venta?.fecha ?? null, programado } : null;
+}
+
+/** El precio de hoy de una presentación entre varias tiendas: el más bajo; `mayor` avisa si otra cobra más. */
+export function precioDeHoy({ ventas, cambios, um, sedes, dia }) {
+  const precios = sedes.flatMap((sede) => precioEnTienda({ ventas, cambios, um, dia }, sede)?.precio ?? []);
+  const fechas = ventas.filter((v) => v.um === um && sedes.some((s) => s.bodega === v.bodega)).map((v) => v.fecha).sort();
+  const base = { fechaPrecio: fechas.at(-1) ?? null, mayor: null };
   if (!precios.length) return { ...base, precio: null };
   const [menor, mayor] = [Math.min(...precios), Math.max(...precios)];
   return { ...base, precio: menor, mayor: mayor > menor ? mayor : null };
+}
+
+/**
+ * Con qué presentaciones se vende un producto: las que vendió la caja o cambiaron de precio en SIESA hace
+ * poco, `[{ um: "P6", factor: 6 }]`. SIESA tiene 8.417 empaques y la mayoría son solo de compra (2026-12-16).
+ * Si no se sabe de ninguna, la unidad del producto.
+ */
+export function presentacionesDe({ ventas, cambios, unidad, factores, sedes, dia }) {
+  const vistas = new Map();
+  for (const v of ventas) if (sedes.some((s) => s.bodega === v.bodega)) vistas.set(v.um, v.factor);
+  const propios = (cambios ?? []).filter((c) => sedes.some((s) => s.lista === c.lista));
+  for (const [um, filas] of agrupar(propios, (c) => c.um)) {
+    const factor = um === unidad ? 1 : factores?.get(um);
+    if (vistas.has(um) || !factor) continue;
+    if ([...agrupar(filas, (f) => f.lista).values()].some((f) => preciosPorUnidad(f, dia)[um].precio != null)) vistas.set(um, factor);
+  }
+  if (!vistas.size) vistas.set(unidad ?? "UND", 1);
+  return [...vistas].map(([um, factor]) => ({ um, factor })).sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um));
 }
 
 /** Regla de un grupo: la guardada o la de arranque. */
@@ -202,7 +247,7 @@ export const politicaDe = (politicas, grupo) => politicas[grupo] ?? politicaInic
 
 /** Órdenes del listado: uno por columna. Sin dato va al final en los dos sentidos. */
 const ORDENES = {
-  producto: (p) => p.descripcion, fecha: (p) => p.ultimaCompra, costo: (p) => p.ultimoCosto, precio: (p) => p.precio,
+  producto: (p) => p.descripcion, fecha: (p) => p.ultimaCompra, costo: (p) => p.ultimoCosto && p.ultimoCosto * (p.factor ?? 1), precio: (p) => p.precio,
   margen: (p) => p.margen, contribucion: (p) => p.contribucion, objetivo: (p) => p.objetivo, sugerido: (p) => p.sugerido,
 };
 

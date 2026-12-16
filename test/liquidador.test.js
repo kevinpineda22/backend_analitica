@@ -3,8 +3,7 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { consultarFiltros } from "../src/liquidador/consultas.js";
-import { costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, validarCompra, precioDeHoy,
+import { contarOpciones, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTAS_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
@@ -65,7 +64,7 @@ test("el costo es la última compra, aunque SIESA la tenga y la base todavía no
   const maestro = { ultimoCosto: 3600, costoPromedio: 5031 };
   const de = (...a) => { const c = costoVigente(maestro, ...a); return [c.ultimoCosto, c.ultimaCompra, c.costoAnterior, c.ico]; };
   assert.deepEqual(de(compras), [5000, "2026-12-12", 4000, 10]);
-  assert.deepEqual(de(compras, { fecha: "2026-12-15", documento: "DSE-2", costo: 6500 }), [6500, "2026-12-15", 5000, 10]);
+  assert.deepEqual(de(compras, { fecha: "2026-12-15", documento: "DSE-2", costo: 6500, ico: 12 }), [6500, "2026-12-15", 5000, 12]);
   assert.deepEqual(de(compras, { fecha: "2026-12-12", documento: "DSE-1", costo: 5001 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de(compras, { fecha: "2026-12-11", documento: "DSE-9", costo: 1 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de([]), [3600, null, null, 0]); // nunca se compró: el del maestro
@@ -108,11 +107,20 @@ test("validar una compra: lo que deja el precio de caja contra el mínimo del gr
   assert.deepEqual([con(20), con(5), con(-3, -10), con(null)], ["cumple", "bajo", "perdida", "sin_venta"]);
 });
 
-test("compras en vivo: la más reciente de cada producto, sin Villahermosa", async () => {
-  const f = (o) => ({ Bodega: "PV009 ", Item: 5065, Tipo: "DSE", Nro: 32872, Fecha: "2026-12-15T00:00:00", Cantidad: 161, Costo: 6500, Movimiento: 9, ...o });
-  const filas = [f({ Nro: 32843, Fecha: "2026-12-12T00:00:00", Costo: 5000, Movimiento: 10 }), f(), f({ Bodega: "00201", Costo: 3250, Movimiento: 11 }), f({ Costo: 0, Movimiento: 12 })];
-  const siesa = crearSiesa({ env: { CONNI_KEY: "k", CONNI_TOKEN: "t" }, fetchImpl: async () => Response.json({ codigo: 0, detalle: { Table: filas } }) });
-  assert.deepEqual([...await siesa.leerComprasVivas()], [["5065", { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500 }]]);
+test("compras en vivo: la más reciente de cada producto, por unidad aunque llegue en paquete, sin Villahermosa ni bonificadas", async () => {
+  const f = (o) => ({ Bodega: "PV009 ", Item: 5065, Documento: "DSE-00032872", Fecha: "2026-12-15T00:00:00", Cantidad_inv: 161, UM_inv: "KL", Costo_promedio_uni: 6500, RowIdMovimiento: 9, Valor_subtotal_local: 6500, Vlr_imp_ICO: 0, Vlr_imp_IBUAA: 0, Vlr_imp_IPCU: 0, Proveedor: "900 - FRUTAS - SAS", ...o });
+  // CEA-00369672: 24 paquetes P2 a 9.353,70; SIESA tiene el costo de la unidad en 4.676,83.
+  const lavaloza = { Item: 8971, Documento: "CEA-00369672", Cantidad_inv: 24, UM_inv: "UND", Costo_promedio_uni: 4676.83, Valor_subtotal_local: 9353.7 };
+  const paginas = [[f({ Documento: "DSE-00032843", Fecha: "2026-12-12T00:00:00", Costo_promedio_uni: 5000, RowIdMovimiento: 10 }), f({ Bodega: "00201", RowIdMovimiento: 11 })], [f(), f({ Valor_subtotal_local: 0, RowIdMovimiento: 12 }), f(lavaloza)]];
+  const responder = (total) => crearSiesa({ env: { CONNI_KEY: "k", CONNI_TOKEN: "t" }, fetchImpl: async (url) => {
+    const n = Number(/numPag=(\d+)/.exec(new URL(url).searchParams.get("paginacion"))[1]);
+    return Response.json({ codigo: 0, detalle: { "total_páginas": total, Datos: paginas[n - 1] } });
+  } });
+  const vivas = await responder(2).leerComprasVivas();
+  assert.deepEqual(vivas.get("5065"), { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500, ico: 0, proveedor: "FRUTAS - SAS", um: "KL", unidades: 161 });
+  assert.deepEqual([vivas.get("8971").costo, vivas.get("8971").unidades], [4676.83, 48]);
+  // Con 30 días son 50 páginas: se avisa en vez de tener a SIESA cuatro minutos ocupada.
+  await assert.rejects(responder(50).leerComprasVivas(), /acortarle los días/);
 });
 
 test("Villahermosa no se liquida", () => {
@@ -127,16 +135,19 @@ test("etiquetas: vale el último precio publicado para ese día y se omite lo qu
   assert.deepEqual(tiendas, [{ lista: "P01", nombre: "Copacabana Principal", cambios: [{ item: "1", descripcion: "Producto 1", um: "UND", precioAnterior: 1000, precio: 1300 }] }]);
 });
 
-test("filtros: cada lista se acota con los otros filtros, no con el propio", async () => {
-  let consulta;
-  const pool = { query: async (sql, valores) => { consulta = { sql, valores }; return { rows: [{ filtro: "marcas", valor: "COLANTA", total: 3 }] }; } };
-  const salida = await consultarFiltros(pool, { negocio: "Fruver", marca: "COLANTA" });
-  assert.deepEqual(salida, { negocios: [], proveedores: [], marcas: [{ valor: "COLANTA", total: 3 }], grupos: [], subgrupos: [] });
-  assert.deepEqual(consulta.valores, ["Fruver", "COLANTA"]);
-  const lista = (nombre) => consulta.sql.split("SELECT '").find((p) => p.startsWith(nombre));
-  assert.match(lista("marcas"), /negocio = \$1/);
-  assert.doesNotMatch(lista("marcas"), /marca = \$2/);
-  assert.match(lista("grupos"), /negocio = \$1 AND marca = \$2/);
+test("filtros: cada lista se acota con los otros filtros, no con el propio", () => {
+  const p = (negocio, marca, grupo) => ({ negocio, marca, grupo });
+  const productos = [p("Fruver", "COLANTA", "40"), p("Fruver", "OTRA", "40"), p("Carnes", "COLANTA", "12"), p("Fruver", null, "41")];
+  const salida = contarOpciones(productos, { negocio: "Fruver", marca: "COLANTA" });
+  assert.deepEqual(salida.marcas, [{ valor: "COLANTA", total: 1 }, { valor: "OTRA", total: 1 }]);
+  assert.deepEqual(salida.negocios, [{ valor: "Carnes", total: 1 }, { valor: "Fruver", total: 1 }]);
+  assert.deepEqual(salida.grupos, [{ valor: "40", total: 1 }]);
+});
+
+test("varias tiendas a la vez; vacío son todas y una que no existe es un error", () => {
+  assert.deepEqual(leerTiendas("P03,P01").map((s) => s.lista), ["P01", "P03"]);
+  assert.equal(leerTiendas("").length, SEDES.length);
+  assert.throws(() => leerTiendas("P01,P02"), /no es válida/);
 });
 
 const solicitud = (o = {}) => ({
@@ -386,11 +397,11 @@ test("no publica si el precio cambió, si falta el ICO o si vende a pérdida sin
 });
 
 test("el precio de hoy es el de la última venta, salvo que SIESA lo haya cambiado después", () => {
-  const listas = [{ lista: "P01", bodega: "PV001" }, { lista: "P03", bodega: "00301" }];
+  const sedes = [{ lista: "P01", bodega: "PV001" }, { lista: "P03", bodega: "00301" }];
   const ventas = [{ bodega: "PV001", um: "KL", precio: 6300, fecha: "2026-12-15" }, { bodega: "00301", um: "KL", precio: 6300, fecha: "2026-12-12" }];
   const cambio = (lista, precio, desde, um = "KL") => ({ lista, um, precio, desde, hasta: null, actualizado: "", id: 1 });
-  const hoyCon = (cambios) => precioDeHoy({ ventas, cambios, um: "KL", listas, dia: "2026-12-16" });
-  assert.deepEqual(hoyCon(null), { um: "KL", fechaPrecio: "2026-12-15", mayor: null, precio: 6300 });
+  const hoyCon = (cambios) => precioDeHoy({ ventas, cambios, um: "KL", sedes, dia: "2026-12-16" });
+  assert.deepEqual(hoyCon(null), { fechaPrecio: "2026-12-15", mayor: null, precio: 6300 });
   // La mandarina: se vendió ayer a 6.300 y hoy rige 8.300 en las dos tiendas.
   assert.equal(hoyCon([cambio("P01", 8300, "2026-12-16"), cambio("P03", 8300, "2026-12-16")]).precio, 8300);
   // Solo una cambió: manda la que cobra menos, y se avisa de la otra.
@@ -411,6 +422,59 @@ test("lee los cambios de muchos productos juntos y parte el grupo si la respuest
   assert.deepEqual(pedidos, [15, 1, 8, 7]);
   assert.equal(leidos.size, 16);
   assert.deepEqual([leidos.get("1").length, leidos.get("2").length, leidos.get("9").length], [1, 0, 1]);
+});
+
+/* ── Listado y lote ─────────────────────────────────────────────────────── */
+/** Un Pilsen que la caja vende por unidad y por P6, un P24 con precio que hace días no se vende, y uno que nadie mueve. */
+function listado({ exacto = {} } = {}) {
+  const maestro = (item, descripcion, o = {}) => ({ item, descripcion, grupo: "41-LICORES", subgrupo: null, proveedor: "BAVARIA", marca: null, negocio: "Abarrotes", unidad: "UND", tipo: "INVENTARIO 19%", descodificado: false, costoPromedio: 2000, ultimoCosto: 2000, ...o });
+  const productos = [maestro("2582", "PILSEN"), maestro("99", "QUIETO"), maestro("50", "RECIEN COMPRADO")];
+  const venta = (bodega, um, factor, precio, ico) => ({ item: "2582", bodega, um, factor, precio, ico, fecha: "2026-12-14" });
+  const pool = { query: async (sql, v = []) => ({ rows: /FROM maestro/.test(sql) ? (v.length ? productos.filter((p) => Array.isArray(v[0]) ? v[0].includes(p.item) : true) : productos)
+    : /ventas_pdv_detalle/.test(sql) ? [venta("PV001", "UND", 1, 3200, 500), venta("PV001", "P6", 6, 18000, 3000), venta("00301", "P6", 6, 18900, 3000)]
+      : /resumen_item_mensual/.test(sql) ? [{ item: "2582", bodegas: ["PV001", "00301"] }]
+        : /merkahorro_siesa\.compras/.test(sql) ? ["2582", "50"].map((item) => ({ item, fecha: "2026-12-09", documento: "CEA-1", um: "UND", cantidad: 10, bruto: 15000, descuentos: 0, ico: 5000, otros: 0 })) : [] }) };
+  const fila = (um, precio, desde = "2026-01-01") => ({ lista: "P01", um, precio, desde, hasta: null, actualizado: "", id: 1 });
+  const siesa = {
+    envioActivo: () => true,
+    leerComprasVivas: async () => new Map(),
+    leerUnidadesDe: async (items) => new Map(items.map((i) => [i, i === "2582" ? [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }, { um: "P24", factor: 24 }] : [{ um: "UND", factor: 1 }]])),
+    leerCambios: async (items, _desde, { soloEmpaques } = {}) => new Map(items.map((i) => [i, soloEmpaques ? [fila("P24", 70000)] : []])),
+    leerPrecios: async (item, listas) => { if (exacto[item]) throw exacto[item]; return Object.fromEntries(listas.map((l) => [l, l === "P01" ? [fila("UND", 3200), fila("P6", 18000)] : []])); },
+  };
+  return crearServicio({ pool, siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
+}
+
+test("el listado trae una fila por presentación, cada una con su costo y su margen", async () => {
+  const { items, total, productos } = await listado().catalogo({ orden: "costo" });
+  assert.deepEqual(items.map((p) => [p.item, p.um, p.factor, p.precio, p.mayor]), [["2582", "UND", 1, 3200, null], ["50", "UND", 1, null, null], ["2582", "P6", 6, 18000, 18900]]);
+  assert.deepEqual([total, productos], [3, 2]);
+  const [und, , p6] = items;
+  assert.equal(und.margen, desglosar({ precio: 3200, costo: 2000, iva: 19, ico: 500 }).margen);
+  assert.equal(p6.margen, desglosar({ precio: 18000, costo: 12000, iva: 19, ico: 3000 }).margen);
+  assert.deepEqual((await listado().codigos({ orden: "costo" })).filas, ["2582/UND", "50/UND", "2582/P6"]);
+});
+
+test("lo que no se vende ni se compra no se lista, pero buscándolo aparece, y con todos sus empaques", async () => {
+  assert.ok(!(await listado().catalogo({})).items.some((p) => p.item === "99"));
+  const { items } = await listado().catalogo({ q: "todo" });
+  assert.ok(items.some((p) => p.item === "99"));
+  assert.deepEqual(items.filter((p) => p.item === "2582").map((p) => [p.um, p.precio]).sort(), [["P24", 70000], ["P6", 18000], ["UND", 3200]]);
+});
+
+test("con varias tiendas elegidas cuentan solo sus precios", async () => {
+  const { items } = await listado().catalogo({ tienda: "P03,P04" });
+  assert.deepEqual(items.map((p) => [p.item, p.um, p.precio]), [["2582", "P6", 18900]]);
+});
+
+test("el lote llega armado en una sola lectura y el precio exacto se pide aparte, sin que una falla tumbe al resto", async () => {
+  const servicio = listado({ exacto: { 50: new Error("SIESA no respondió") } });
+  const { productos } = await servicio.lote(["2582"]);
+  assert.deepEqual(productos[0].precios.sedes.filter((s) => s.precios.P6).map((s) => [s.lista, s.precios.P6.precio]), [["P01", 18000], ["P03", 18900]]);
+  assert.deepEqual([productos[0].ico.compra.porUnidad, productos[0].ico.caja["P01/P6"]], [500, 3000]);
+  const exactos = await servicio.exactos(["2582", "50"]);
+  assert.equal(exactos[0].precios.sedes[0].precios.P6.precio, 18000);
+  assert.match(exactos[1].error, /No se pudo leer/);
 });
 
 /* ── Permisos ───────────────────────────────────────────────────────────── */

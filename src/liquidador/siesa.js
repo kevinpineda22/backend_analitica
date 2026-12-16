@@ -26,9 +26,10 @@ const ESPERA_MS = 30_000;
 const FILAS_ICO = 1000;
 const PAGINAS_ICO = 3;
 const FILAS_COMPRAS = 1000;
-const PAGINAS_COMPRAS = 20;
+const PAGINAS_COMPRAS = 12;
 const PARTES = 6;
 const ITEMS_POR_CONSULTA = 15;
+const UNIDADES_POR_CONSULTA = 40;
 // Connekta admite 25 consultas simultáneas en TODA la empresa y responde 429 a las demás.
 const ESPERAS_TOPE_MS = [600, 1500, 3500];
 const DIA = 86_400_000;
@@ -40,7 +41,7 @@ const enTexto = (v) => (typeof v === "string" ? v : JSON.stringify(v ?? ""));
 export class ErrorSiesa extends Error {}
 
 /** Corre `tarea` sobre cada elemento, de a `limite` a la vez. */
-async function enTandas(elementos, limite, tarea) {
+export async function enTandas(elementos, limite, tarea) {
   const salida = new Array(elementos.length);
   let siguiente = 0;
   await Promise.all(Array.from({ length: Math.min(limite, elementos.length) }, async () => {
@@ -107,7 +108,9 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     if (!env.CONNI_KEY || !env.CONNI_TOKEN) throw new ErrorSiesa("El servidor no tiene configurado el acceso a SIESA.");
   }
 
-  async function pedir(base, descripcion, paginacion, parametros) {
+  const pedir = async (...pedido) => (await pedirPagina(...pedido)).filas;
+
+  async function pedirPagina(base, descripcion, paginacion, parametros) {
     const query = new URLSearchParams({ idCompania: idCompania(), descripcion, paginacion, ...(parametros && { parametros }) });
     let respuesta;
     try {
@@ -116,14 +119,14 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       throw Object.assign(new ErrorSiesa("SIESA no respondió a tiempo."), { cause: error, reintentable: true });
     }
     const cuerpo = await respuesta.json().catch(() => null);
-    if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return [];
+    if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return { filas: [], paginas: 0 };
     const filas = cuerpo?.detalle?.Table ?? cuerpo?.detalle?.Datos;
     if (!respuesta.ok || cuerpo?.codigo !== 0 || !Array.isArray(filas)) {
       throw Object.assign(new ErrorSiesa(`SIESA respondió ${respuesta.status} al consultar ${descripcion}.`), { reintentable: respuesta.status >= 500, ocupado: respuesta.status === 429 });
     }
     // Un filtro mal escrito no da error: devuelve una fila con `alerta`.
     if (filas.some((f) => f?.alerta)) throw new ErrorSiesa(`SIESA no aceptó el filtro de ${descripcion}.`);
-    return filas;
+    return { filas, paginas: Number(cuerpo.detalle["total_páginas"]) || 1 };
   }
 
   async function conReintento(tarea) {
@@ -166,24 +169,32 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
   }
 
   /**
-   * Última compra de cada producto en los días más recientes, en vivo (docs/CONSULTA_COSTOS_CONNEKTA.md):
-   * la base se carga una vez al día y las compras de hoy llegan al día siguiente.
+   * Última compra de cada producto en los días más recientes, en vivo. Es la consulta de María José, de
+   * Compras (docs/CONSULTA_COSTOS_CONNEKTA.md): la base se carga una vez al día y lo de hoy llega mañana.
    */
   async function leerComprasVivas() {
     const base = env.SIESA_CONNEKTA_URL || "https://servicios.siesacloud.com/api/connekta/v3/ejecutarconsulta";
+    const leerPagina = (n) => conReintento(() => pedirPagina(base, "merkahorro_compras_marginador", `numPag=${n}|tamPag=${FILAS_COMPRAS}`));
+    const primera = await leerPagina(1);
+    if (primera.paginas > PAGINAS_COMPRAS) throw new ErrorSiesa(`La consulta de compras trae ${primera.paginas} páginas: hay que acortarle los días en Connekta.`);
+    const resto = await enTandas(Array.from({ length: Math.max(0, primera.paginas - 1) }, (_, i) => i + 2), 3, leerPagina);
     const porItem = new Map();
-    for (let pagina = 1; ; pagina++) {
-      if (pagina > PAGINAS_COMPRAS) throw new ErrorSiesa("SIESA devolvió demasiadas compras recientes.");
-      const filas = await conReintento(() => pedir(base, "merkahorro_liquidador_compras", `numPag=${pagina}|tamPag=${FILAS_COMPRAS}`));
-      for (const f of filas) {
-        const [item, costo] = [texto(f.Item), Number(f.Costo)];
-        if (!item || !(costo > 0) || !(Number(f.Cantidad) > 0) || BODEGAS_FUERA.includes(texto(f.Bodega))) continue;
-        const compra = { fecha: texto(f.Fecha).slice(0, 10), documento: `${texto(f.Tipo)}-${texto(f.Nro).padStart(8, "0")}`, orden: Number(f.Movimiento), costo };
-        const previa = porItem.get(item);
-        if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) porItem.set(item, compra);
-      }
-      if (filas.length < FILAS_COMPRAS) return porItem;
+    for (const f of [primera, ...resto].flatMap((p) => p.filas)) {
+      // `Valor_subtotal_local` y los impuestos vienen por PAQUETE si se compró en P6; el costo promedio, siempre por unidad.
+      const [item, costo, subtotal] = [texto(f.Item), Number(f.Costo_promedio_uni), Number(f.Valor_subtotal_local)];
+      // Subtotal 0 = bonificada: no dice el costo.
+      if (!item || !(costo > 0) || !(subtotal > 0) || BODEGAS_FUERA.includes(texto(f.Bodega))) continue;
+      const impuestos = Number(f.Vlr_imp_ICO) + Number(f.Vlr_imp_IBUAA) + Number(f.Vlr_imp_IPCU);
+      const factor = Math.max(1, Math.round((subtotal + impuestos) / costo));
+      const compra = {
+        fecha: texto(f.Fecha).slice(0, 10), documento: texto(f.Documento), orden: Number(f.RowIdMovimiento), costo,
+        ico: Math.round((Number(f.Vlr_imp_ICO) / factor) * 10000) / 10000,
+        proveedor: texto(f.Proveedor).replace(/^\S+ - /, ""), um: texto(f.UM_inv), unidades: Number(f.Cantidad_inv) * factor,
+      };
+      const previa = porItem.get(item);
+      if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) porItem.set(item, compra);
     }
+    return porItem;
   }
 
   /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */
@@ -229,20 +240,29 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
   /**
    * Los precios que empezaron a regir desde `desde` para MUCHOS productos: `Map(item → filas)`. El filtro
    * admite varios ítems, así que 300 productos salen en unas 20 consultas y 3 segundos (2026-12-16).
+   * Con `soloEmpaques`, únicamente los de presentaciones distintas de la unidad.
    */
-  async function leerCambios(items, desde) {
+  async function leerCambios(items, desde, { soloEmpaques = false } = {}) {
     const inicio = Date.parse(`${desde}T00:00:00Z`);
-    const leerGrupo = async (grupo) => {
-      const filas = await leer("API_v2_ItemsPrecios", `f120_id in (${grupo.join(",")}) and f126_fecha_activacion>=''${desde}''`);
+    const extra = soloEmpaques ? " and f126_id_unidad_medida<>''UND'' and f126_id_unidad_medida<>''KL''" : "";
+    const filas = await leerJuntos(items, ITEMS_POR_CONSULTA,
+      (grupo) => leer("API_v2_ItemsPrecios", `f120_id in (${grupo.join(",")}) and f126_fecha_activacion>=''${desde}''${extra}`),
+      (item) => leerTramo(`f120_id=${item}${extra}`, inicio, inicio + 1600 * DIA));
+    return new Map(items.map((item) => [item, leerFilas(filas.get(Number(item)) ?? [], item)]));
+  }
+
+  /** Filas de muchos ítems, de a grupos; el grupo que llena la página se parte. `solo` lee el ítem que no entra ni solo. */
+  async function leerJuntos(items, cuantos, leerGrupo, solo) {
+    const completo = async (grupo) => {
+      const filas = await leerGrupo(grupo);
       if (filas.length < FILAS_PAGINA) return filas;
-      if (grupo.length === 1) return leerTramo(`f120_id=${grupo[0]}`, inicio, inicio + 800 * DIA);
+      if (grupo.length === 1) return solo(grupo[0]);
       const mitad = Math.ceil(grupo.length / 2);
-      return (await Promise.all([leerGrupo(grupo.slice(0, mitad)), leerGrupo(grupo.slice(mitad))])).flat();
+      return (await Promise.all([completo(grupo.slice(0, mitad)), completo(grupo.slice(mitad))])).flat();
     };
     const grupos = [];
-    for (let i = 0; i < items.length; i += ITEMS_POR_CONSULTA) grupos.push(items.slice(i, i + ITEMS_POR_CONSULTA));
-    const filas = agrupar((await enTandas(grupos, 6, leerGrupo)).flat(), (f) => Number(f.f120_id));
-    return new Map(items.map((item) => [item, leerFilas(filas.get(Number(item)) ?? [], item)]));
+    for (let i = 0; i < items.length; i += cuantos) grupos.push(items.slice(i, i + cuantos));
+    return agrupar((await enTandas(grupos, 6, completo)).flat(), (f) => Number(f.f120_id));
   }
 
   const leerFilas = (filas, item) => filas.filter((f) => Number(f.f126_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item))
@@ -282,12 +302,16 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
   }
 
   /** Presentaciones del ítem con su factor: `{ um: "P6", factor: 6 }`. */
-  async function leerUnidades(item) {
-    const filas = await leer("API_v2_ItemsUnidadesMedida", `f120_id=${item}`);
-    return filas.filter((f) => Number(f.f120_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item))
+  const leerUnidades = async (item) => (await leerUnidadesDe([item])).get(item);
+
+  /** Las de muchos ítems: `Map(item → presentaciones)`. */
+  async function leerUnidadesDe(items) {
+    const filas = await leerJuntos(items, UNIDADES_POR_CONSULTA, (grupo) => leer("API_v2_ItemsUnidadesMedida", `f120_id in (${grupo.join(",")})`),
+      () => { throw new ErrorSiesa("SIESA devolvió demasiadas presentaciones para un producto."); });
+    return new Map(items.map((item) => [item, (filas.get(Number(item)) ?? []).filter((f) => Number(f.f120_id_cia ?? 1) === 1)
       .map((f) => ({ um: texto(f.f122_id_unidad).toUpperCase(), factor: Number(f.f122_factor) }))
       .filter((u) => u.um && u.factor > 0)
-      .sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um));
+      .sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um))]));
   }
 
   /** Costo promedio y existencia por bodega, en vivo (t400). */
@@ -335,5 +359,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerCostosBodega, publicar };
+  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerUnidadesDe, leerCostosBodega, publicar };
 }

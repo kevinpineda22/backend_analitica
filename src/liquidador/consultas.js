@@ -1,6 +1,6 @@
 /* Consultas del liquidador a Postgres: maestro, compras, caja e historial propio. */
 
-import { texto } from "./reglas.js";
+import { DIMENSIONES, texto } from "./reglas.js";
 
 const ESQUEMA = "merkahorro_siesa";
 
@@ -22,7 +22,8 @@ const MAESTRO = `
       NULLIF(BTRIM(idunimedidainv), '') AS unidad,
       BTRIM(desctipoinventario) AS tipo,
       BTRIM(indestado) = '1' AS activo,
-      COALESCE("EST-ESTADO", '') ILIKE 'DES%' AS descodificado,
+      -- SIESA marca la baja en dos criterios distintos, y no siempre en los dos.
+      (COALESCE("EST-ESTADO", '') ILIKE 'DES%' OR COALESCE("024-ESTADO DEL ITEM", '') ILIKE 'INA%') AS descodificado,
       COALESCE("EST-ESTADO", '') ILIKE 'ALM%' AS almacen,
       NULLIF(GREATEST(costopromuni, 0), 0)::float8 AS "costoPromedio",
       NULLIF(GREATEST(ultimocostounitario, 0), 0)::float8 AS "ultimoCosto"
@@ -32,33 +33,6 @@ const MAESTRO = `
       fechaultimacompra DESC NULLS LAST, referencia DESC
   )`;
 const VENDIBLE = `activo AND tipo ILIKE 'INVENTARIO%' AND NOT almacen`;
-
-/** Filtros del listado: columna del maestro → nombre de su lista de opciones. */
-export const DIMENSIONES = { negocio: "negocios", proveedor: "proveedores", marca: "marcas", grupo: "grupos", subgrupo: "subgrupos" };
-
-/**
- * Opciones de cada filtro con cuántos productos tiene. Cada lista se acota con los
- * OTROS filtros elegidos, no con el propio: así se puede cambiar de marca sin quitarla.
- * `soloItems` limita a esos códigos.
- */
-export async function consultarFiltros(pool, filtros = {}, soloItems = null) {
-  const valores = [];
-  const usar = (v) => `$${valores.push(v)}`;
-  const donde = [VENDIBLE, "NOT descodificado", soloItems && `item = ANY(${usar(soloItems)}::text[])`].filter(Boolean);
-  const elegidos = Object.keys(DIMENSIONES).filter((campo) => texto(filtros[campo]))
-    .map((campo) => ({ campo, condicion: `${campo} = ${usar(texto(filtros[campo]))}` }));
-  const opciones = Object.entries(DIMENSIONES).map(([campo, lista]) => {
-    const otros = elegidos.filter((e) => e.campo !== campo).map((e) => e.condicion);
-    return `SELECT '${lista}' AS filtro, ${campo} AS valor, COUNT(*)::int AS total FROM vendibles
-      WHERE ${[`${campo} IS NOT NULL`, ...otros].join(" AND ")} GROUP BY ${campo}`;
-  });
-  const { rows } = await pool.query(`WITH ${MAESTRO},
-    vendibles AS MATERIALIZED (SELECT ${Object.keys(DIMENSIONES).join(", ")} FROM maestro WHERE ${donde.join(" AND ")})
-    ${opciones.join(" UNION ALL ")} ORDER BY valor`, valores);
-  const salida = Object.fromEntries(Object.values(DIMENSIONES).map((lista) => [lista, []]));
-  for (const { filtro, valor, total } of rows) salida[filtro].push({ valor, total });
-  return salida;
-}
 
 /** Todos los productos que cumplen los filtros. El orden, el margen y la página los pone el servicio. */
 export async function consultarCatalogo(pool, filtros) {
@@ -72,8 +46,9 @@ export async function consultarCatalogo(pool, filtros) {
   } else {
     for (const p of palabras) donde.push(`descripcion ILIKE ${usar(`%${p.replace(/[\\%_]/g, "\\$&")}%`)}`);
   }
+  if (filtros.items) donde.push(`item = ANY(${usar(filtros.items)}::text[])`);
   // Los descodificados solo aparecen si se los busca por nombre o código.
-  if (!palabras.length) donde.push("NOT descodificado");
+  else if (!palabras.length) donde.push("NOT descodificado");
   for (const campo of Object.keys(DIMENSIONES)) {
     if (texto(filtros[campo])) donde.push(`${campo} = ${usar(texto(filtros[campo]))}`);
   }
@@ -83,11 +58,12 @@ export async function consultarCatalogo(pool, filtros) {
   return rows;
 }
 
-/** Último día en que se publicó un precio de cada producto. */
+/** Último día en que se publicó un precio de cada presentación. */
 export async function consultarLiquidados(pool) {
   const { rows } = await pool.query(`
-    SELECT item, MAX(creado_en AT TIME ZONE 'America/Bogota')::date::text AS dia
-    FROM liquidador.publicaciones WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item`);
+    SELECT item, linea->>'um' AS um, MAX(creado_en AT TIME ZONE 'America/Bogota')::date::text AS dia
+    FROM liquidador.publicaciones, jsonb_array_elements(lineas) AS linea
+    WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item, linea->>'um'`);
   return rows;
 }
 
@@ -98,27 +74,29 @@ export async function consultarItem(pool, item) {
   return rows[0] ?? null;
 }
 
-/** Productos que esas bodegas vendieron desde `desde` (primer día de un mes). */
+/** Qué bodegas vendieron cada producto desde `desde` (primer día de un mes). */
 export async function consultarVendidos(pool, bodegas, desde) {
   const { rows } = await pool.query(`
-    SELECT item FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual
-    WHERE mes >= $1::date AND bodega = ANY($2::text[]) GROUP BY item HAVING SUM(ventas) > 0`, [desde, bodegas]);
-  return rows.map((r) => r.item);
+    SELECT item, array_agg(bodega) AS bodegas FROM (
+      SELECT item, bodega FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual
+      WHERE mes >= $1::date AND bodega = ANY($2::text[]) GROUP BY item, bodega HAVING SUM(ventas) > 0
+    ) v GROUP BY item`, [desde, bodegas]);
+  return rows;
 }
 
 /**
- * Precio de LISTA por unidad con que la caja hizo la última venta de cada producto:
- * el detalle lo guarda antes de la rebaja. Coincidió con SIESA en 54 de 60 productos;
+ * Precio de LISTA con que la caja hizo la última venta de cada presentación en cada tienda: el
+ * detalle lo guarda antes de la rebaja, y el de un P6 es el del paquete entero. Coincidió con SIESA en 54 de 60 productos;
  * los otros 6 habían cambiado de precio después de esa venta (2026-12-16). Va sin unir
  * con el maestro: unidas, Postgres elige un plan que tarda más de 90 s.
  */
 export async function consultarPreciosCaja(pool, bodegas, desde) {
   const { rows } = await pool.query(`
-    SELECT DISTINCT ON (id_item, bodega) LTRIM(BTRIM(id_item), '0') AS item, BTRIM(bodega) AS bodega, UPPER(BTRIM(unidad_medida)) AS um,
-           precio_unit_det::float8 AS precio, fecha_docto::text AS fecha
+    SELECT DISTINCT ON (id_item, bodega, unidad_medida) LTRIM(BTRIM(id_item), '0') AS item, BTRIM(bodega) AS bodega, UPPER(BTRIM(unidad_medida)) AS um,
+           factor::float8 AS factor, precio_unit_det::float8 AS precio, COALESCE(ico_vlr_uni, 0)::float8 AS ico, fecha_docto::text AS fecha
     FROM ${ESQUEMA}.ventas_pdv_detalle
-    WHERE fecha_docto >= $1::date AND cantidad > 0 AND precio_unit_det > 0 AND factor = 1 AND BTRIM(bodega) = ANY($2::text[])
-    ORDER BY id_item, bodega, fecha_docto DESC, fecha_ts_creacion DESC`, [desde, bodegas]);
+    WHERE fecha_docto >= $1::date AND cantidad > 0 AND precio_unit_det > 0 AND factor > 0 AND BTRIM(bodega) = ANY($2::text[])
+    ORDER BY id_item, bodega, unidad_medida, fecha_docto DESC, fecha_ts_creacion DESC`, [desde, bodegas]);
   return rows;
 }
 
