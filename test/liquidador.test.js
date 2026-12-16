@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
-import { costoConMerma, desglosar, sugerir } from "../src/liquidador/calculo.js";
+import { desglosar, sugerir } from "../src/liquidador/calculo.js";
 import { consultarFiltros } from "../src/liquidador/consultas.js";
-import { conMargenBajo, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, ordenar, preciosPorUnidad, resultadoVendido, resumirCompra, SEDES, validarCompra } from "../src/liquidador/reglas.js";
+import { costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, validarCompra, precioDeHoy,
+} from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTAS_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
 import { armarPlano, crearSiesa } from "../src/liquidador/siesa.js";
@@ -33,7 +34,6 @@ test("el sugerido cumple el objetivo y redondea hacia arriba", () => {
     assert.ok(desglosar({ precio, costo: 17738.52, iva: 19, ico }).margen >= 22);
     assert.ok(desglosar({ precio: precio - 50, costo: 17738.52, iva: 19, ico }).margen < 22);
   }
-  assert.equal(costoConMerma(900, 10), 1000);
   assert.throws(() => sugerir({ costo: 400, iva: 19, ico: 500, objetivo: 20 }), /ICO/);
 });
 
@@ -60,17 +60,36 @@ test("el costo de una compra se arma como en SIESA: sin IVA y con ICO", () => {
   assert.equal(c.costo, 2476.29); // = ultimocostounitario de SIESA
 });
 
-test("margen y contribución de caja, y cuándo está por debajo del mínimo", () => {
-  const v = (ventas, costo, impuestos = ventas * 0.19) => ({ ventas, costo, impuestos });
-  assert.deepEqual(resultadoVendido(v(1000, 900), 19), { margen: 10, contribucion: 100 });
-  // El ICO está en el costo: también cuenta como venta, o la cerveza parecería perder plata.
-  assert.deepEqual(resultadoVendido(v(1000, 1000, 390), 19), { margen: 16.67, contribucion: 200 });
-  assert.equal(resultadoVendido(v(1000, 0), 19), null);
-  assert.equal(resultadoVendido(v(1000, 900), null), null);
-  assert.equal(resultadoVendido(undefined, 19), null);
-  assert.equal(conMargenBajo(10, "32-GRANOS", {}), true); // 12 % de arranque
-  assert.equal(conMargenBajo(10, "32-GRANOS", { "32-GRANOS": { minimo: 5 } }), false);
-  assert.equal(conMargenBajo(null, "32-GRANOS", {}), false);
+test("el costo es la última compra, aunque SIESA la tenga y la base todavía no", () => {
+  const compras = [{ fecha: "2026-12-12", documento: "DSE-1", costo: 5000, ico: 10 }, { fecha: "2026-12-10", documento: "DSE-0", costo: 4000, ico: 0 }];
+  const maestro = { ultimoCosto: 3600, costoPromedio: 5031 };
+  const de = (...a) => { const c = costoVigente(maestro, ...a); return [c.ultimoCosto, c.ultimaCompra, c.costoAnterior, c.ico]; };
+  assert.deepEqual(de(compras), [5000, "2026-12-12", 4000, 10]);
+  assert.deepEqual(de(compras, { fecha: "2026-12-15", documento: "DSE-2", costo: 6500 }), [6500, "2026-12-15", 5000, 10]);
+  assert.deepEqual(de(compras, { fecha: "2026-12-12", documento: "DSE-1", costo: 5001 }), [5000, "2026-12-12", 4000, 10]);
+  assert.deepEqual(de(compras, { fecha: "2026-12-11", documento: "DSE-9", costo: 1 }), [5000, "2026-12-12", 4000, 10]);
+  assert.deepEqual(de([]), [3600, null, null, 0]); // nunca se compró: el del maestro
+});
+
+test("margen actual y sugerido: los mismos números del Excel de Compras (2026-12-15)", () => {
+  const politica = { margen: 30, minimo: 18, redondeo: 50 };
+  const de = (ultimoCosto, precio) => liquidar({ ultimoCosto, precio, iva: 0, ico: 0 }, politica);
+  assert.deepEqual(de(6500, 6300), { margen: -3.17, contribucion: -200, sugerido: 9300, objetivo: 30, minimo: 18, redondeo: 50 }); // mandarina extra
+  assert.equal(de(4800, 5200).margen, 7.69); // tomate cherry
+  assert.equal(de(5300, 5900).margen, 10.17); // cebolla roja
+  assert.equal(de(5300, null).margen, null);
+  assert.equal(de(null, 5900).sugerido, null);
+});
+
+test("costo subió y bajó se miden contra la compra anterior; margen bajo, contra el mínimo", () => {
+  const p = (ultimoCosto, costoAnterior, margen = 20) => ({ ultimoCosto, costoAnterior, margen, minimo: 18 });
+  assert.equal(cumpleCambio(p(6500, 5000), "subio"), true);
+  assert.equal(cumpleCambio(p(5050, 5000), "subio"), false);
+  assert.equal(cumpleCambio(p(4000, 5000), "bajo"), true);
+  assert.equal(cumpleCambio(p(4000, null), "bajo"), false);
+  assert.equal(cumpleCambio(p(1, 1, 10), "margen"), true);
+  assert.equal(cumpleCambio(p(1, 1, null), "margen"), false);
+  assert.equal(cumpleCambio(p(1, 1), ""), true);
 });
 
 test("el listado va de menor a mayor margen; sin dato después y lo liquidado al final", () => {
@@ -80,17 +99,20 @@ test("el listado va de menor a mayor margen; sin dato después y lo liquidado al
   assert.deepEqual(nombres(undefined), ["bajo", "alto", "sin dato", "hecho"]);
   assert.deepEqual(nombres("-margen"), ["alto", "bajo", "sin dato", "hecho"]);
   assert.deepEqual(nombres("-fecha"), ["bajo", "alto", "sin dato", "hecho"]);
+  assert.deepEqual(nombres("producto"), ["alto", "bajo", "sin dato", "hecho"]);
   assert.deepEqual(nombres("constructor"), nombres("margen"));
 });
 
-test("validar una compra: el costo nuevo contra lo que hoy cobra la caja", () => {
-  const venta = { ventas: 10000, impuestos: 1900, unidades: 10 }; // $1.190 al público, $1.000 sin IVA
-  const con = (costo, politica = { minimo: 12, merma: 0 }) => validarCompra({ costo, venta, iva: 19, politica });
-  assert.deepEqual(con(800), { estado: "cumple", precio: 1190, margen: 20, contribucion: 200 });
-  assert.equal(con(900).estado, "bajo");
-  assert.equal(con(1100).estado, "perdida");
-  assert.equal(con(900, { minimo: 5, merma: 20 }).estado, "perdida"); // 900 con 20 % de merma son 1.125
-  assert.equal(validarCompra({ costo: 1, venta: undefined, iva: 19, politica: { minimo: 12, merma: 0 } }).estado, "sin_venta");
+test("validar una compra: lo que deja el precio de caja contra el mínimo del grupo", () => {
+  const con = (margen, contribucion = 100) => validarCompra({ margen, contribucion, minimo: 12 });
+  assert.deepEqual([con(20), con(5), con(-3, -10), con(null)], ["cumple", "bajo", "perdida", "sin_venta"]);
+});
+
+test("compras en vivo: la más reciente de cada producto, sin Villahermosa", async () => {
+  const f = (o) => ({ Bodega: "PV009 ", Item: 5065, Tipo: "DSE", Nro: 32872, Fecha: "2026-12-15T00:00:00", Cantidad: 161, Costo: 6500, Movimiento: 9, ...o });
+  const filas = [f({ Nro: 32843, Fecha: "2026-12-12T00:00:00", Costo: 5000, Movimiento: 10 }), f(), f({ Bodega: "00201", Costo: 3250, Movimiento: 11 }), f({ Costo: 0, Movimiento: 12 })];
+  const siesa = crearSiesa({ env: { CONNI_KEY: "k", CONNI_TOKEN: "t" }, fetchImpl: async () => Response.json({ codigo: 0, detalle: { Table: filas } }) });
+  assert.deepEqual([...await siesa.leerComprasVivas()], [["5065", { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500 }]]);
 });
 
 test("Villahermosa no se liquida", () => {
@@ -285,6 +307,7 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
     envioActivo: () => envio,
     leerUnidades: async () => [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }],
     leerCostosBodega: async () => ({}),
+    leerComprasVivas: async () => { throw new Error("401"); }, // sin la consulta registrada se sigue con la base
     leerPrecios: async (_item, listas) => Object.fromEntries(listas.map((lista) => [lista, [
       { um: "P6", precio: vigente, desde: "2026-09-12", hasta: null, actualizado: "", id: 1 },
       ...(enviados.length && queda ? [{ um: "P6", precio: 19900, desde: "2026-12-16", hasta: null, actualizado: "", id: 2 }] : []),
@@ -308,7 +331,7 @@ test("publica, relee SIESA y confirma; repetir el mismo envío no manda dos vece
   assert.equal(p.estado, "confirmada");
   assert.match(p.detalle, /Precios e ICO comprobados/);
   assert.equal(p.lineas[0].factor, 6);
-  assert.equal(p.lineas[0].margen, 11.64); // contra el costo más alto: 2.534,59 × 6
+  assert.equal(p.lineas[0].margen, 13.67); // contra la última compra: 2.476,29 × 6
   assert.equal(m.enviados[0]["Impuestos en valor"].length, 1);
   assert.equal((await m.publicar()).id, ID);
   assert.equal(m.enviados.length, 1);
@@ -360,6 +383,34 @@ test("no publica si el precio cambió, si falta el ICO o si vende a pérdida sin
   const m = montar();
   await m.publicar({ motivo: "Liquidación por vencimiento", lineas: [{ ...linea, precio: 15000 }] });
   assert.equal(m.enviados.length, 1);
+});
+
+test("el precio de hoy es el de la última venta, salvo que SIESA lo haya cambiado después", () => {
+  const listas = [{ lista: "P01", bodega: "PV001" }, { lista: "P03", bodega: "00301" }];
+  const ventas = [{ bodega: "PV001", um: "KL", precio: 6300, fecha: "2026-12-15" }, { bodega: "00301", um: "KL", precio: 6300, fecha: "2026-12-12" }];
+  const cambio = (lista, precio, desde, um = "KL") => ({ lista, um, precio, desde, hasta: null, actualizado: "", id: 1 });
+  const hoyCon = (cambios) => precioDeHoy({ ventas, cambios, um: "KL", listas, dia: "2026-12-16" });
+  assert.deepEqual(hoyCon(null), { um: "KL", fechaPrecio: "2026-12-15", mayor: null, precio: 6300 });
+  // La mandarina: se vendió ayer a 6.300 y hoy rige 8.300 en las dos tiendas.
+  assert.equal(hoyCon([cambio("P01", 8300, "2026-12-16"), cambio("P03", 8300, "2026-12-16")]).precio, 8300);
+  // Solo una cambió: manda la que cobra menos, y se avisa de la otra.
+  assert.deepEqual([hoyCon([cambio("P01", 8300, "2026-12-16")])].map((p) => [p.precio, p.mayor]), [[6300, 8300]]);
+  // Ni lo programado para mañana, ni lo anterior a la venta, ni otra presentación cambian el de hoy.
+  assert.equal(hoyCon([cambio("P01", 9000, "2026-12-17"), cambio("P01", 5000, "2026-12-14"), cambio("P01", 500, "2026-12-16", "GR")]).precio, 6300);
+});
+
+test("lee los cambios de muchos productos juntos y parte el grupo si la respuesta llega llena", async () => {
+  const pedidos = [];
+  const fila = (item, i) => ({ f120_id: item, f126_id_cia: 1, f126_id_lista_precio: "P01", f126_id_unidad_medida: "KL", f126_precio: 100 + i, f126_fecha_activacion: "2026-12-16T00:00:00", f126_rowid: i });
+  const siesa = crearSiesa({ env: { CONNI_KEY: "k", CONNI_TOKEN: "t" }, fetchImpl: async (url) => {
+    const items = /in \(([\d,]+)\)/.exec(new URL(url).searchParams.get("parametros"))[1].split(",");
+    pedidos.push(items.length);
+    return Response.json({ codigo: 0, detalle: { Table: items.length > 8 ? Array.from({ length: 100 }, (_, i) => fila(items[0], i)) : [fila(items[0], 1)] } });
+  } });
+  const leidos = await siesa.leerCambios(Array.from({ length: 16 }, (_, i) => String(i + 1)), "2026-12-09");
+  assert.deepEqual(pedidos, [15, 1, 8, 7]);
+  assert.equal(leidos.size, 16);
+  assert.deepEqual([leidos.get("1").length, leidos.get("2").length, leidos.get("9").length], [1, 0, 1]);
 });
 
 /* ── Permisos ───────────────────────────────────────────────────────────── */

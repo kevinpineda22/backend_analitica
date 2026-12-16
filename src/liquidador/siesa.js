@@ -19,13 +19,16 @@
    se arma y se guarda todo, pero no se llama a SIESA.
    ============================================================================= */
 
-import { texto } from "./reglas.js";
+import { agrupar, BODEGAS_FUERA, texto } from "./reglas.js";
 
 const FILAS_PAGINA = 100;
 const ESPERA_MS = 30_000;
 const FILAS_ICO = 1000;
 const PAGINAS_ICO = 3;
+const FILAS_COMPRAS = 1000;
+const PAGINAS_COMPRAS = 20;
 const PARTES = 6;
+const ITEMS_POR_CONSULTA = 15;
 // Connekta admite 25 consultas simultáneas en TODA la empresa y responde 429 a las demás.
 const ESPERAS_TOPE_MS = [600, 1500, 3500];
 const DIA = 86_400_000;
@@ -162,6 +165,27 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     return icos;
   }
 
+  /**
+   * Última compra de cada producto en los días más recientes, en vivo (docs/CONSULTA_COSTOS_CONNEKTA.md):
+   * la base se carga una vez al día y las compras de hoy llegan al día siguiente.
+   */
+  async function leerComprasVivas() {
+    const base = env.SIESA_CONNEKTA_URL || "https://servicios.siesacloud.com/api/connekta/v3/ejecutarconsulta";
+    const porItem = new Map();
+    for (let pagina = 1; ; pagina++) {
+      if (pagina > PAGINAS_COMPRAS) throw new ErrorSiesa("SIESA devolvió demasiadas compras recientes.");
+      const filas = await conReintento(() => pedir(base, "merkahorro_liquidador_compras", `numPag=${pagina}|tamPag=${FILAS_COMPRAS}`));
+      for (const f of filas) {
+        const [item, costo] = [texto(f.Item), Number(f.Costo)];
+        if (!item || !(costo > 0) || !(Number(f.Cantidad) > 0) || BODEGAS_FUERA.includes(texto(f.Bodega))) continue;
+        const compra = { fecha: texto(f.Fecha).slice(0, 10), documento: `${texto(f.Tipo)}-${texto(f.Nro).padStart(8, "0")}`, orden: Number(f.Movimiento), costo };
+        const previa = porItem.get(item);
+        if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) porItem.set(item, compra);
+      }
+      if (filas.length < FILAS_COMPRAS) return porItem;
+    }
+  }
+
   /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */
   async function leerTramo(filtro, desde, hasta) {
     const filas = await leer("API_v2_ItemsPrecios",
@@ -200,6 +224,25 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       }
     }
     return leerFilas(filas, item).filter((f) => f.lista === lista);
+  }
+
+  /**
+   * Los precios que empezaron a regir desde `desde` para MUCHOS productos: `Map(item → filas)`. El filtro
+   * admite varios ítems, así que 300 productos salen en unas 20 consultas y 3 segundos (2026-12-16).
+   */
+  async function leerCambios(items, desde) {
+    const inicio = Date.parse(`${desde}T00:00:00Z`);
+    const leerGrupo = async (grupo) => {
+      const filas = await leer("API_v2_ItemsPrecios", `f120_id in (${grupo.join(",")}) and f126_fecha_activacion>=''${desde}''`);
+      if (filas.length < FILAS_PAGINA) return filas;
+      if (grupo.length === 1) return leerTramo(`f120_id=${grupo[0]}`, inicio, inicio + 800 * DIA);
+      const mitad = Math.ceil(grupo.length / 2);
+      return (await Promise.all([leerGrupo(grupo.slice(0, mitad)), leerGrupo(grupo.slice(mitad))])).flat();
+    };
+    const grupos = [];
+    for (let i = 0; i < items.length; i += ITEMS_POR_CONSULTA) grupos.push(items.slice(i, i + ITEMS_POR_CONSULTA));
+    const filas = agrupar((await enTandas(grupos, 6, leerGrupo)).flat(), (f) => Number(f.f120_id));
+    return new Map(items.map((item) => [item, leerFilas(filas.get(Number(item)) ?? [], item)]));
   }
 
   const leerFilas = (filas, item) => filas.filter((f) => Number(f.f126_id_cia ?? 1) === 1 && Number(f.f120_id) === Number(item))
@@ -292,5 +335,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerPrecios, leerPreciosLista, leerIcoLista, leerUnidades, leerCostosBodega, publicar };
+  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerCostosBodega, publicar };
 }

@@ -25,8 +25,7 @@ const MAESTRO = `
       COALESCE("EST-ESTADO", '') ILIKE 'DES%' AS descodificado,
       COALESCE("EST-ESTADO", '') ILIKE 'ALM%' AS almacen,
       NULLIF(GREATEST(costopromuni, 0), 0)::float8 AS "costoPromedio",
-      NULLIF(GREATEST(ultimocostounitario, 0), 0)::float8 AS "ultimoCosto",
-      fechaultimacompra::date AS ultima_compra
+      NULLIF(GREATEST(ultimocostounitario, 0), 0)::float8 AS "ultimoCosto"
     FROM ${ESQUEMA}.dimitems
     ORDER BY LTRIM(BTRIM(item), '0'),
       GREATEST(COALESCE(fechaultimaventa, '1900-01-01'), COALESCE(fechaultimaentrada, '1900-01-01'), COALESCE(fechaultimasalida, '1900-01-01')) DESC,
@@ -34,15 +33,8 @@ const MAESTRO = `
   )`;
 const VENDIBLE = `activo AND tipo ILIKE 'INVENTARIO%' AND NOT almacen`;
 
-/** Cambio de costo que ya vale la pena mirar: último costo 2 % distinto del promedio. */
-const CAMBIO = {
-  subio: `"ultimoCosto" > "costoPromedio" * 1.02`,
-  bajo: `"ultimoCosto" < "costoPromedio" * 0.98`,
-};
-const condicionDe = (cambio) => (Object.hasOwn(CAMBIO, cambio) ? CAMBIO[cambio] : null);
-
 /** Filtros del listado: columna del maestro → nombre de su lista de opciones. */
-const DIMENSIONES = { negocio: "negocios", proveedor: "proveedores", marca: "marcas", grupo: "grupos", subgrupo: "subgrupos" };
+export const DIMENSIONES = { negocio: "negocios", proveedor: "proveedores", marca: "marcas", grupo: "grupos", subgrupo: "subgrupos" };
 
 /**
  * Opciones de cada filtro con cuántos productos tiene. Cada lista se acota con los
@@ -52,7 +44,7 @@ const DIMENSIONES = { negocio: "negocios", proveedor: "proveedores", marca: "mar
 export async function consultarFiltros(pool, filtros = {}, soloItems = null) {
   const valores = [];
   const usar = (v) => `$${valores.push(v)}`;
-  const donde = [VENDIBLE, "NOT descodificado", condicionDe(filtros.cambio), soloItems && `item = ANY(${usar(soloItems)}::text[])`].filter(Boolean);
+  const donde = [VENDIBLE, "NOT descodificado", soloItems && `item = ANY(${usar(soloItems)}::text[])`].filter(Boolean);
   const elegidos = Object.keys(DIMENSIONES).filter((campo) => texto(filtros[campo]))
     .map((campo) => ({ campo, condicion: `${campo} = ${usar(texto(filtros[campo]))}` }));
   const opciones = Object.entries(DIMENSIONES).map(([campo, lista]) => {
@@ -67,15 +59,6 @@ export async function consultarFiltros(pool, filtros = {}, soloItems = null) {
   for (const { filtro, valor, total } of rows) salida[filtro].push({ valor, total });
   return salida;
 }
-
-/* Lo ya liquidado: hay un precio publicado después de la última compra. El costo
-   promedio tarda en alcanzar al último, así que sin esto un producto recién
-   liquidado seguiría encabezando la lista de los que subieron. */
-const LIQUIDADOS = `
-  liquidados AS (
-    SELECT item, MAX(creado_en AT TIME ZONE 'America/Bogota')::date AS dia
-    FROM liquidador.publicaciones WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item
-  )`;
 
 /** Todos los productos que cumplen los filtros. El orden, el margen y la página los pone el servicio. */
 export async function consultarCatalogo(pool, filtros) {
@@ -94,52 +77,48 @@ export async function consultarCatalogo(pool, filtros) {
   for (const campo of Object.keys(DIMENSIONES)) {
     if (texto(filtros[campo])) donde.push(`${campo} = ${usar(texto(filtros[campo]))}`);
   }
-  const cambio = condicionDe(filtros.cambio);
-  if (cambio) donde.push(cambio);
-  const { rows } = await pool.query(`WITH ${MAESTRO}, ${LIQUIDADOS}
-    SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado,
-           "costoPromedio", "ultimoCosto", ultima_compra::text AS "ultimaCompra",
-           CASE WHEN dia >= COALESCE(ultima_compra, dia) THEN dia::text END AS liquidado
-    FROM maestro LEFT JOIN liquidados USING (item) WHERE ${donde.join(" AND ")}`, valores);
+  const { rows } = await pool.query(`WITH ${MAESTRO}
+    SELECT item, descripcion, grupo, subgrupo, proveedor, marca, negocio, unidad, tipo, descodificado, "costoPromedio", "ultimoCosto"
+    FROM maestro WHERE ${donde.join(" AND ")}`, valores);
+  return rows;
+}
+
+/** Último día en que se publicó un precio de cada producto. */
+export async function consultarLiquidados(pool) {
+  const { rows } = await pool.query(`
+    SELECT item, MAX(creado_en AT TIME ZONE 'America/Bogota')::date::text AS dia
+    FROM liquidador.publicaciones WHERE estado IN ('confirmada', 'sin_confirmar') GROUP BY item`);
   return rows;
 }
 
 export async function consultarItem(pool, item) {
   const { rows } = await pool.query(`WITH ${MAESTRO}
-    SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado, activo,
-           "costoPromedio", "ultimoCosto", ultima_compra::text AS "ultimaCompra"
+    SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado, activo, "costoPromedio", "ultimoCosto"
     FROM maestro WHERE item = $1`, [item]);
   return rows[0] ?? null;
 }
 
+/** Productos que esas bodegas vendieron desde `desde` (primer día de un mes). */
+export async function consultarVendidos(pool, bodegas, desde) {
+  const { rows } = await pool.query(`
+    SELECT item FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual
+    WHERE mes >= $1::date AND bodega = ANY($2::text[]) GROUP BY item HAVING SUM(ventas) > 0`, [desde, bodegas]);
+  return rows.map((r) => r.item);
+}
+
 /**
- * Venta por producto desde `desde` (primer día de un mes) en esas bodegas. Va
- * SIN unir con el maestro a propósito: unidas en una consulta, Postgres calcula
- * mal cuántas filas hay y recorre una tabla entera por cada fila de la otra
- * (más de 90 s contra 2 s por separado, medido el 2026-12-15).
+ * Precio de LISTA por unidad con que la caja hizo la última venta de cada producto:
+ * el detalle lo guarda antes de la rebaja. Coincidió con SIESA en 54 de 60 productos;
+ * los otros 6 habían cambiado de precio después de esa venta (2026-12-16). Va sin unir
+ * con el maestro: unidas, Postgres elige un plan que tarda más de 90 s.
  */
-export async function consultarVentas(pool, bodegas, desde) {
+export async function consultarPreciosCaja(pool, bodegas, desde) {
   const { rows } = await pool.query(`
-    SELECT item, SUM(ventas)::float8 AS ventas, SUM(costo)::float8 AS costo, SUM(impuestos)::float8 AS impuestos
-    FROM ${ESQUEMA}.ventas_pdv_resumen_item_mensual
-    WHERE mes >= $1::date AND bodega = ANY($2::text[]) GROUP BY item`, [desde, bodegas]);
-  return rows;
-}
-
-/** Venta del último día que se vendió cada producto: lo más cercano al precio que cobra hoy la caja. */
-export async function consultarUltimaVenta(pool, bodegas, desde) {
-  const { rows } = await pool.query(`
-    SELECT DISTINCT ON (item) item, fecha::date::text AS fecha, SUM(ventas)::float8 AS ventas, SUM(impuestos)::float8 AS impuestos,
-           SUM(unidades)::float8 AS unidades
-    FROM ${ESQUEMA}.ventas_pdv_resumen_item_diario
-    WHERE fecha >= $1::date AND bodega = ANY($2::text[])
-    GROUP BY item, fecha HAVING SUM(unidades) > 0 AND SUM(ventas) > 0
-    ORDER BY item, fecha DESC`, [desde, bodegas]);
-  return rows;
-}
-
-export async function consultarVendibles(pool) {
-  const { rows } = await pool.query(`WITH ${MAESTRO} SELECT item, tipo, grupo FROM maestro WHERE ${VENDIBLE} AND NOT descodificado`);
+    SELECT DISTINCT ON (id_item, bodega) LTRIM(BTRIM(id_item), '0') AS item, BTRIM(bodega) AS bodega, UPPER(BTRIM(unidad_medida)) AS um,
+           precio_unit_det::float8 AS precio, fecha_docto::text AS fecha
+    FROM ${ESQUEMA}.ventas_pdv_detalle
+    WHERE fecha_docto >= $1::date AND cantidad > 0 AND precio_unit_det > 0 AND factor = 1 AND BTRIM(bodega) = ANY($2::text[])
+    ORDER BY id_item, bodega, fecha_docto DESC, fecha_ts_creacion DESC`, [desde, bodegas]);
   return rows;
 }
 
@@ -149,34 +128,40 @@ const COMPRA = `fecha::date::text AS fecha, documento, BTRIM(razon_social_provee
            COALESCE(vlr_imp_ico, 0)::float8 AS ico,
            (COALESCE(vlr_imp_ibuaa, 0) + COALESCE(vlr_imp_ipcu, 0))::float8 AS otros`;
 
+/* Entran las facturas (CEA) y los documentos soporte (DSE), que es como llega buena parte
+   del Fruver. Sin anuladas ni bonificadas (bruto 0: no dicen el costo). */
+const COMPRA_VALIDA = `LEFT(UPPER(documento), 3) IN ('CEA', 'DSE') AND estado <> 'Anulado' AND cantidad > 0 AND valor_bruto_local > 0`;
+
 /**
- * La última compra de cada producto desde `desde`, con su ficha del maestro. Entran las
- * facturas (CEA) y los documentos soporte (DSE), que es como llega buena parte del Fruver.
+ * La última compra de cada producto y la última de un día ANTERIOR, en ese orden.
+ * Es el costo con que se liquida. El `ultimocostounitario` del maestro no sirve: junta las
+ * compras de Villahermosa y coincidió con el Excel de Compras en 26 de 192 productos
+ * de Fruver; la última compra, en 179 (2026-12-16).
  */
-export async function consultarComprasRecientes(pool, desde, bodegasFuera) {
-  const { rows } = await pool.query(`WITH ${MAESTRO}, ${LIQUIDADOS},
-    recientes AS MATERIALIZED (
-      SELECT DISTINCT ON (item) item::text AS item, ${COMPRA}
-      FROM ${ESQUEMA}.compras
-      WHERE fecha >= $1::date AND LEFT(UPPER(documento), 3) IN ('CEA', 'DSE') AND estado <> 'Anulado'
-        AND cantidad > 0 AND valor_bruto_local > 0 AND BTRIM(bodega) <> ALL($2::text[])
-      ORDER BY item, fecha DESC, id DESC
-    )
-    SELECT r.*, m.descripcion, m.grupo, m.negocio, m.tipo, m."costoPromedio",
-           CASE WHEN l.dia >= r.fecha::date THEN l.dia::text END AS liquidado
-    FROM recientes r JOIN maestro m USING (item) LEFT JOIN liquidados l USING (item)
-    WHERE ${VENDIBLE}`, [desde, bodegasFuera]);
+export async function consultarUltimasCompras(pool, bodegasFuera) {
+  const { rows } = await pool.query(`
+    SELECT DISTINCT ON (item, orden) item::text AS item, ${COMPRA}
+    FROM (
+      SELECT *, DENSE_RANK() OVER (PARTITION BY item ORDER BY fecha::date DESC) AS orden
+      FROM ${ESQUEMA}.compras WHERE ${COMPRA_VALIDA} AND BTRIM(bodega) <> ALL($1::text[])
+    ) c
+    WHERE orden <= 2 ORDER BY item, orden, fecha::date DESC, id DESC`, [bodegasFuera]);
   return rows;
 }
 
-/** Últimas entradas de almacén. Sin anuladas ni bonificadas (bruto 0: no dicen el costo). */
-export async function consultarCompras(pool, item) {
+/** Hasta cuándo están cargadas las compras en la base. */
+export async function consultarCargaCompras(pool) {
+  const { rows } = await pool.query(`SELECT ultima_sync AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo = 'compras'`);
+  return rows[0]?.hasta ?? null;
+}
+
+/** Últimas compras de un producto, la más reciente primero. */
+export async function consultarCompras(pool, item, bodegasFuera) {
   const { rows } = await pool.query(`
     SELECT ${COMPRA}
     FROM ${ESQUEMA}.compras
-    WHERE item = $1::int AND UPPER(documento) LIKE 'CEA%' AND estado <> 'Anulado'
-      AND cantidad > 0 AND valor_bruto_local > 0 AND fecha >= now() - interval '12 months'
-    ORDER BY fecha DESC, id DESC LIMIT 12`, [item]);
+    WHERE item = $1::int AND ${COMPRA_VALIDA} AND BTRIM(bodega) <> ALL($2::text[])
+    ORDER BY fecha::date DESC, id DESC LIMIT 12`, [item, bodegasFuera]);
   return rows;
 }
 
@@ -210,24 +195,24 @@ export async function consultarIcoCaja(pool, item) {
 
 export async function consultarPolitica(pool, grupo) {
   const { rows } = await pool.query(`
-    SELECT margen::float8, minimo::float8, merma::float8, redondeo, actualizado_por AS "actualizadoPor", actualizado_en AS "actualizadoEn"
+    SELECT margen::float8, minimo::float8, redondeo, actualizado_por AS "actualizadoPor", actualizado_en AS "actualizadoEn"
     FROM liquidador.politicas WHERE grupo = $1`, [grupo]);
   return rows[0] ?? null;
 }
 
-/** Reglas guardadas por grupo: `{ "41-LICORES": { minimo: 12, merma: 0 } }`. */
+/** Reglas guardadas por grupo: `{ "41-LICORES": { margen: 22, minimo: 12, redondeo: 50 } }`. */
 export async function consultarPoliticas(pool) {
-  const { rows } = await pool.query("SELECT grupo, minimo::float8, merma::float8 FROM liquidador.politicas");
+  const { rows } = await pool.query("SELECT grupo, margen::float8, minimo::float8, redondeo FROM liquidador.politicas");
   return Object.fromEntries(rows.map(({ grupo, ...regla }) => [grupo, regla]));
 }
 
 export async function guardarPolitica(pool, grupo, p, usuario) {
   await pool.query(`
     INSERT INTO liquidador.politicas (grupo, margen, minimo, merma, redondeo, actualizado_por)
-    VALUES ($1, $2, $3, $4, $5, $6)
+    VALUES ($1, $2, $3, 0, $4, $5)
     ON CONFLICT (grupo) DO UPDATE SET margen = EXCLUDED.margen, minimo = EXCLUDED.minimo, merma = EXCLUDED.merma,
       redondeo = EXCLUDED.redondeo, actualizado_por = EXCLUDED.actualizado_por, actualizado_en = now()`,
-  [grupo, p.margen, p.minimo, p.merma, p.redondeo, usuario]);
+  [grupo, p.margen, p.minimo, p.redondeo, usuario]);
 }
 
 const PUBLICACION = `id, item, descripcion, fecha_activacion::text AS "fechaActivacion", estado, lineas, motivo, detalle,

@@ -29,12 +29,6 @@ const numero = (valor, nombre, { min = 0, max = 1e9 } = {}) => {
 
 const redondear = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 
-/** Costo que se liquida: lo que se pierde por merma lo paga lo que sí se vende. */
-export function costoConMerma(costo, merma = 0) {
-  const base = numero(costo, "Costo", { min: 0.01 });
-  return base / (1 - numero(merma, "Merma", { max: 95 }) / 100);
-}
-
 /** Qué deja un precio de venta. `costo` e `ico` van en la misma presentación que el precio. */
 export function desglosar({ precio, costo, iva, ico = 0 }) {
   const p = numero(precio, "Precio", { min: 0.01 });
