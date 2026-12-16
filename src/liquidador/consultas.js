@@ -127,9 +127,9 @@ export async function consultarUltimasCompras(pool, bodegasFuera) {
   return rows;
 }
 
-/** Hasta cuándo están cargadas las compras en la base. */
+/** Hasta cuándo están cargadas las compras en la base. La hora se guarda en la de Colombia, sin zona: leída tal cual, en Vercel (UTC) daba 5 horas menos. */
 export async function consultarCargaCompras(pool) {
-  const { rows } = await pool.query(`SELECT ultima_sync AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo = 'compras'`);
+  const { rows } = await pool.query(`SELECT ultima_sync AT TIME ZONE 'America/Bogota' AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo = 'compras'`);
   return rows[0]?.hasta ?? null;
 }
 
