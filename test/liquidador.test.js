@@ -452,7 +452,24 @@ test("el listado trae una fila por presentación, cada una con su costo y su mar
   const [und, , p6] = items;
   assert.equal(und.margen, desglosar({ precio: 3200, costo: 2000, iva: 19, ico: 500 }).margen);
   assert.equal(p6.margen, desglosar({ precio: 18000, costo: 12000, iva: 19, ico: 3000 }).margen);
-  assert.deepEqual((await listado().codigos({ orden: "costo" })).filas, ["2582/UND", "50/UND", "2582/P6"]);
+  assert.deepEqual((await listado().catalogo({ orden: "costo" })).filas, ["2582/UND", "50/UND", "2582/P6"]);
+});
+
+test("una copia nueva del servidor usa lo que ya resumió otra, y sin la tabla sigue leyendo", async () => {
+  const guardado = new Map();
+  let pesadas = 0;
+  const pool = (conTabla) => ({ query: async (sql, v = []) => {
+    if (/liquidador\.lecturas/.test(sql)) {
+      if (!conTabla) throw Object.assign(new Error("no existe"), { code: "42P01" });
+      if (/INSERT/.test(sql)) { guardado.set(v[0], { marca: v[1], datos: JSON.parse(v[2]) }); return { rows: [] }; }
+      return { rows: guardado.get(v[0])?.marca === v[1] ? [guardado.get(v[0])] : [] };
+    }
+    if (/resumen_item_mensual|ventas_pdv_detalle|merkahorro_siesa\.compras/.test(sql)) pesadas++;
+    return { rows: [] };
+  } });
+  const siesa = { leerComprasVivas: async () => new Map() };
+  const abrir = async (conTabla) => { pesadas = 0; await crearServicio({ pool: pool(conTabla), siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} }).catalogo({}); return pesadas; };
+  assert.deepEqual([await abrir(true), await abrir(true), await abrir(false)], [3, 0, 3]);
 });
 
 test("lo que no se vende ni se compra no se lista, pero buscándolo aparece, y con todos sus empaques", async () => {

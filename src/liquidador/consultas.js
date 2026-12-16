@@ -225,6 +225,19 @@ export async function consultarCambiosDelDia(pool, fecha) {
   return rows;
 }
 
+/** Una lectura ya resumida por otra copia del servidor, si es de la misma carga y de hace menos de 3 horas. */
+export async function consultarLectura(pool, clave, marca) {
+  const { rows } = await pool.query(`
+    SELECT datos FROM liquidador.lecturas WHERE clave = $1 AND marca = $2 AND leida > now() - interval '3 hours'`, [clave, marca]);
+  return rows[0]?.datos ?? null;
+}
+
+export async function guardarLectura(pool, clave, marca, datos) {
+  await pool.query(`
+    INSERT INTO liquidador.lecturas (clave, marca, datos) VALUES ($1, $2, $3::jsonb)
+    ON CONFLICT (clave) DO UPDATE SET marca = EXCLUDED.marca, datos = EXCLUDED.datos, leida = now()`, [clave, marca, JSON.stringify(datos)]);
+}
+
 /** Guarda la publicación ANTES de llamar a SIESA. Lanza 23505 si el id se repite o hay otra en curso. */
 export async function crearPublicacion(pool, p) {
   // Una función que se cortó a mitad de camino dejaría el producto trabado.

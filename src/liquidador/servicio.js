@@ -25,6 +25,8 @@ const TOPE_EMPAQUES = 40;
 const DIAS_EMPAQUES = 730;
 export const LOTE_POR_PEDIDO = 150;
 export const EXACTOS_POR_PEDIDO = 10;
+/** Con más filas que estas no se ofrece liquidar la lista completa (igual que en el front). */
+const MAXIMO_LOTE = 1500;
 const BODEGAS = SEDES.map((s) => s.bodega);
 const sinTabla = (error) => error?.code === "42P01" || error?.code === "3F000";
 /** ¿Hay que mirar el impuesto al consumo? Si lo trajo una compra, o si es licor o cigarrillo. */
@@ -66,18 +68,29 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     log("[liquidador] compras en vivo:", error.message);
     return null;
   })), null);
+  const cargaCompras = () => recordar("carga", () => bd.consultarCargaCompras(pool));
+  /** Una lectura pesada de la réplica: de la memoria, de la tabla que comparten las copias del servidor, o de cero. */
+  const compartida = (clave, leer) => recordar(clave, async () => {
+    const marca = `${hoy()} ${(await cargaCompras())?.toISOString?.() ?? ""}`;
+    const avisar = (error) => { if (!sinTabla(error)) log("[liquidador] lectura compartida:", error.message); return null; };
+    const guardada = await bd.consultarLectura(pool, clave, marca).catch(avisar);
+    if (guardada) return guardada;
+    const datos = await leer();
+    await bd.guardarLectura(pool, clave, marca, datos).catch(avisar);
+    return datos;
+  }, VIGENCIA_LARGA_MS);
   const comprasGuardadas = () => recordar("compras", async () => {
     const porItem = new Map();
-    for (const { item, ...c } of await bd.consultarUltimasCompras(pool, BODEGAS_FUERA)) {
+    for (const { item, ...c } of await compartida("ultimas_compras", () => bd.consultarUltimasCompras(pool, BODEGAS_FUERA))) {
       porItem.set(item, [...(porItem.get(item) ?? []), resumirCompra(c)]);
     }
     return porItem;
   }, VIGENCIA_LARGA_MS);
   const ventasCaja = () => recordar("precios", async () => agrupar(
-    await bd.consultarPreciosCaja(pool, BODEGAS, sumarDias(hoy(), -DIAS_PRECIO_CAJA)), (v) => v.item));
+    await compartida("precios_caja", () => bd.consultarPreciosCaja(pool, BODEGAS, sumarDias(hoy(), -DIAS_PRECIO_CAJA))), (v) => v.item), VIGENCIA_LARGA_MS);
   /** `Map(item → bodegas que lo vendieron)` en este mes y el anterior. */
   const vendidos = () => recordar("vendidos", async () => new Map(
-    (await bd.consultarVendidos(pool, BODEGAS, inicioVentas())).map((v) => [v.item, v.bodegas])), VIGENCIA_LARGA_MS);
+    (await compartida("vendidos_por_tienda", () => bd.consultarVendidos(pool, BODEGAS, inicioVentas()))).map((v) => [v.item, v.bodegas])), VIGENCIA_LARGA_MS);
 
   /** Lo leído de SIESA por producto, que vale VIGENCIA_MS: precios activados en los últimos días, y los de sus empaques. */
   const [cambios, empaques] = [new Map(), new Map()];
@@ -147,7 +160,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
 
   /** Hasta cuándo están al día los costos que se muestran. */
   async function costosAlDia() {
-    const [vivas, hasta] = await Promise.all([comprasVivas(), recordar("carga", () => bd.consultarCargaCompras(pool))]);
+    const [vivas, hasta] = await Promise.all([comprasVivas(), cargaCompras()]);
     return { enVivo: vivas !== null, hasta };
   }
 
@@ -236,7 +249,8 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   const listar = async (pedido) => ordenar(await elegir(pedido, { alDia: true }), pedido.orden);
 
   async function catalogo(pedido) {
-    const [filas, costos] = await Promise.all([listar(pedido), costosAlDia()]);
+    const filas = await listar(pedido);
+    const [costos, opciones] = await Promise.all([costosAlDia(), filtros(pedido)]);
     const pagina = Math.min(Math.max(Math.trunc(Number(pedido.pagina)) || 1, 1), 1000);
     let enPagina = filas.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA);
     if (enPagina.some((p) => !p.alDia)) {
@@ -249,13 +263,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       preciosAlDia: enPagina.every((p) => p.alDia),
       // Se pagina por fila; `productos` cuenta cada producto una vez, aunque tenga varias presentaciones.
       costos, total: filas.length, productos: new Set(filas.map((p) => p.item)).size, hayMas: filas.length > pagina * POR_PAGINA, pagina,
+      // Todo en una respuesta: un pedido aparte puede caer en otra copia del servidor, que arranca de cero.
+      filtros: opciones,
+      // La lista completa ("123/P6"), para liquidarla entera.
+      filas: filas.length <= MAXIMO_LOTE ? filas.map((p) => `${p.item}/${p.um}`) : null,
     };
-  }
-
-  /** La lista completa, para liquidarla entera: `filas` son "123/P6"; `items`, los códigos sin repetir. */
-  async function codigos(pedido) {
-    const filas = await listar(pedido);
-    return { items: [...new Set(filas.map((p) => p.item))], filas: filas.map((p) => `${p.item}/${p.um}`) };
   }
 
   /**
@@ -494,5 +506,5 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return { fechas, fecha, tiendas: fecha ? etiquetasPorTienda(await bd.consultarCambiosDelDia(pool, fecha)) : [] };
   }
 
-  return { filtros, catalogo, codigos, lote, exactos, validarCompras, ficha, precios, publicar, verificar, etiquetas };
+  return { filtros, catalogo, lote, exactos, validarCompras, ficha, precios, publicar, verificar, etiquetas };
 }
