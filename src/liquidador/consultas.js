@@ -69,7 +69,7 @@ export async function consultarLiquidados(pool) {
 
 export async function consultarItem(pool, item) {
   const { rows } = await pool.query(`WITH ${MAESTRO}
-    SELECT item, descripcion, grupo, subgrupo, proveedor, unidad, tipo, descodificado, activo, "costoPromedio", "ultimoCosto"
+    SELECT item, descripcion, grupo, subgrupo, proveedor, negocio, unidad, tipo, descodificado, activo, "costoPromedio", "ultimoCosto"
     FROM maestro WHERE item = $1`, [item]);
   return rows[0] ?? null;
 }
@@ -113,17 +113,23 @@ const COMPRA_VALIDA = `LEFT(UPPER(documento), 3) IN ('CEA', 'DSE') AND estado <>
 /**
  * La última compra de cada producto y la última de un día ANTERIOR, en ese orden.
  * Es el costo con que se liquida. El `ultimocostounitario` del maestro no sirve: junta las
- * compras de Villahermosa y coincidió con el Excel de Compras en 26 de 192 productos
+ * compras de Villahermosa en todos los negocios y coincidió con el Excel de Compras en 26 de 192 productos
  * de Fruver; la última compra, en 179 (2026-12-16).
  */
-export async function consultarUltimasCompras(pool, bodegasFuera) {
+export async function consultarUltimasCompras(pool, bodegasSoloCarnes) {
+  // Las bodegas de `bodegasSoloCarnes` cuentan solo para los productos de Carnes (el mismo criterio que `negocio` en el maestro).
   const { rows } = await pool.query(`
+    WITH carnes AS (
+      SELECT DISTINCT LTRIM(BTRIM(item), '0')::int AS item FROM ${ESQUEMA}.dimitems
+      WHERE desctipoinventario ILIKE '%CARNES%' AND LTRIM(BTRIM(item), '0') ~ '^[0-9]+$'
+    )
     SELECT DISTINCT ON (item, orden) item::text AS item, ${COMPRA}
     FROM (
       SELECT *, DENSE_RANK() OVER (PARTITION BY item ORDER BY fecha::date DESC) AS orden
-      FROM ${ESQUEMA}.compras WHERE ${COMPRA_VALIDA} AND BTRIM(bodega) <> ALL($1::text[])
+      FROM ${ESQUEMA}.compras
+      WHERE ${COMPRA_VALIDA} AND (BTRIM(bodega) <> ALL($1::text[]) OR item = ANY(ARRAY(SELECT item FROM carnes)))
     ) c
-    WHERE orden <= 2 ORDER BY item, orden, fecha::date DESC, id DESC`, [bodegasFuera]);
+    WHERE orden <= 2 ORDER BY item, orden, fecha::date DESC, id DESC`, [bodegasSoloCarnes]);
   return rows;
 }
 

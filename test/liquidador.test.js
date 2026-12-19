@@ -3,7 +3,7 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { contarOpciones, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, validarCompra, precioDeHoy,
+import { contarOpciones, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTA_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
@@ -107,7 +107,7 @@ test("validar una compra: lo que deja el precio de caja contra el mínimo del gr
   assert.deepEqual([con(20), con(5), con(-3, -10), con(null)], ["cumple", "bajo", "perdida", "sin_venta"]);
 });
 
-test("compras en vivo: la más reciente de cada producto, por unidad aunque llegue en paquete, sin Villahermosa ni bonificadas", async () => {
+test("compras en vivo: la más reciente de cada producto y bodega, por unidad aunque llegue en paquete, sin bonificadas", async () => {
   const f = (o) => ({ Bodega: "PV009 ", Item: 5065, Documento: "DSE-00032872", Fecha: "2026-12-15T00:00:00", Cantidad_inv: 161, UM_inv: "KL", Costo_promedio_uni: 6500, RowIdMovimiento: 9, Valor_subtotal_local: 6500, Vlr_imp_ICO: 0, Vlr_imp_IBUAA: 0, Vlr_imp_IPCU: 0, Proveedor: "900 - FRUTAS - SAS", ...o });
   // CEA-00369672: 24 paquetes P2 a 9.353,70; SIESA tiene el costo de la unidad en 4.676,83.
   const lavaloza = { Item: 8971, Documento: "CEA-00369672", Cantidad_inv: 24, UM_inv: "UND", Costo_promedio_uni: 4676.83, Valor_subtotal_local: 9353.7 };
@@ -117,15 +117,23 @@ test("compras en vivo: la más reciente de cada producto, por unidad aunque lleg
     return Response.json({ codigo: 0, detalle: { "total_páginas": total, Datos: paginas[n - 1] } });
   } });
   const vivas = await responder(2).leerComprasVivas();
-  assert.deepEqual(vivas.get("5065"), { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500, ico: 0, proveedor: "FRUTAS - SAS", um: "KL", unidades: 161 });
-  assert.deepEqual([vivas.get("8971").costo, vivas.get("8971").unidades], [4676.83, 48]);
+  assert.deepEqual(vivas.get("5065").find((c) => c.bodega === "PV009"), { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500, bodega: "PV009", ico: 0, proveedor: "FRUTAS - SAS", um: "KL", unidades: 161 });
+  assert.deepEqual(vivas.get("5065").map((c) => c.bodega).sort(), ["00201", "PV009"]);
+  // Villahermosa cuenta solo en Carnes.
+  assert.equal(ultimaCompraViva(vivas.get("5065"), "Fruver").bodega, "PV009");
+  assert.equal(ultimaCompraViva(vivas.get("5065"), "Carnes").bodega, "00201");
+  assert.deepEqual([vivas.get("8971")[0].costo, vivas.get("8971")[0].unidades], [4676.83, 48]);
   // Con 30 días son 50 páginas: se avisa en vez de tener a SIESA cuatro minutos ocupada.
   await assert.rejects(responder(50).leerComprasVivas(), /acortarle los días/);
 });
 
-test("Villahermosa no se liquida", () => {
-  assert.equal(SEDES.some((s) => s.lista === "P02" || s.bodega === "00201"), false);
-  assert.throws(() => leerPublicacion(solicitud({ lineas: [{ ...solicitud().lineas[0], lista: "P02" }] }), HOY), /no es de una tienda/);
+test("Villahermosa se liquida solo en Carnes", () => {
+  const listas = (negocio) => sedesDel(negocio).map((s) => s.lista);
+  assert.equal(listas("Carnes").includes("P02"), true);
+  assert.equal(listas("Fruver").includes("P02") || listas("Abarrotes").includes("P02") || listas(null).includes("P02"), false);
+  assert.equal(listas("Fruver").length, SEDES.length - 1);
+  assert.deepEqual([bodegasFueraDel("Carnes"), bodegasFueraDel("Fruver")], [[], ["00201"]]);
+  assert.throws(() => leerPublicacion(solicitud({ lineas: [{ ...solicitud().lineas[0], lista: "P09" }] }), HOY), /no es de una tienda/);
 });
 
 test("etiquetas: vale el último precio publicado para ese día y se omite lo que no cambia", () => {
@@ -147,7 +155,7 @@ test("filtros: cada lista se acota con los otros filtros, no con el propio", () 
 test("varias tiendas a la vez; vacío son todas y una que no existe es un error", () => {
   assert.deepEqual(leerTiendas("P03,P01").map((s) => s.lista), ["P01", "P03"]);
   assert.equal(leerTiendas("").length, SEDES.length);
-  assert.throws(() => leerTiendas("P01,P02"), /no es válida/);
+  assert.throws(() => leerTiendas("P01,P09"), /no es válida/);
 });
 
 const solicitud = (o = {}) => ({
@@ -336,6 +344,13 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
   return { publicar, servicio, guardadas, enviados, pool, siesa };
 }
 
+test("un producto que no es de Carnes no se publica en Villahermosa, y no se manda nada", async () => {
+  const m = montar();
+  const linea = solicitud().lineas[0];
+  await assert.rejects(m.publicar({ lineas: [linea, { ...linea, lista: "P02" }] }), /Villahermosa no liquida productos/);
+  assert.equal(m.enviados.length, 0);
+});
+
 test("publica, relee SIESA y confirma; repetir el mismo envío no manda dos veces", async () => {
   const m = montar();
   const p = await m.publicar();
@@ -510,7 +525,9 @@ test("un solo permiso para consultar y publicar; sin él no se ve ni se publica 
     const ver = await pedir("/items/2582", "si");
     assert.equal(ver.status, 200);
     assert.equal(ver.headers.get("cache-control"), "no-store");
-    const cuerpo = { method: "POST", body: JSON.stringify(solicitud()) };
+    // La fecha de mañana: una fija vence y la solicitud se rechaza antes de mirar el permiso.
+    const manana = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const cuerpo = { method: "POST", body: JSON.stringify(solicitud({ fechaActivacion: manana })) };
     assert.equal((await pedir("/publicaciones", null, cuerpo)).status, 401);
     assert.equal((await pedir("/publicaciones", "otro", cuerpo)).status, 403);
     assert.equal((await pedir("/politicas", "otro", { method: "PUT", body: "{}" })).status, 403);

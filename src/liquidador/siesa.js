@@ -19,7 +19,7 @@
    se arma y se guarda todo, pero no se llama a SIESA.
    ============================================================================= */
 
-import { agrupar, BODEGAS_FUERA, texto } from "./reglas.js";
+import { agrupar, texto } from "./reglas.js";
 
 const FILAS_PAGINA = 100;
 const ESPERA_MS = 30_000;
@@ -169,7 +169,7 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
   }
 
   /**
-   * Última compra de cada producto en los días más recientes, en vivo. Es la consulta de María José, de
+   * Última compra de cada producto en cada bodega, en los días más recientes, en vivo. Es la consulta de María José, de
    * Compras (docs/CONSULTA_COSTOS_CONNEKTA.md): la base se carga una vez al día y lo de hoy llega mañana.
    */
   async function leerComprasVivas() {
@@ -183,18 +183,21 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       // `Valor_subtotal_local` y los impuestos vienen por PAQUETE si se compró en P6; el costo promedio, siempre por unidad.
       const [item, costo, subtotal] = [texto(f.Item), Number(f.Costo_promedio_uni), Number(f.Valor_subtotal_local)];
       // Subtotal 0 = bonificada: no dice el costo.
-      if (!item || !(costo > 0) || !(subtotal > 0) || BODEGAS_FUERA.includes(texto(f.Bodega))) continue;
+      if (!item || !(costo > 0) || !(subtotal > 0)) continue;
       const impuestos = Number(f.Vlr_imp_ICO) + Number(f.Vlr_imp_IBUAA) + Number(f.Vlr_imp_IPCU);
       const factor = Math.max(1, Math.round((subtotal + impuestos) / costo));
       const compra = {
-        fecha: texto(f.Fecha).slice(0, 10), documento: texto(f.Documento), orden: Number(f.RowIdMovimiento), costo,
+        fecha: texto(f.Fecha).slice(0, 10), documento: texto(f.Documento), orden: Number(f.RowIdMovimiento), costo, bodega: texto(f.Bodega),
         ico: Math.round((Number(f.Vlr_imp_ICO) / factor) * 10000) / 10000,
         proveedor: texto(f.Proveedor).replace(/^\S+ - /, ""), um: texto(f.UM_inv), unidades: Number(f.Cantidad_inv) * factor,
       };
-      const previa = porItem.get(item);
-      if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) porItem.set(item, compra);
+      // La última de cada bodega: qué bodegas cuentan depende del negocio del producto (ultimaCompraViva).
+      const delItem = porItem.get(item) ?? new Map();
+      const previa = delItem.get(compra.bodega);
+      if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) delItem.set(compra.bodega, compra);
+      porItem.set(item, delItem);
     }
-    return porItem;
+    return new Map([...porItem].map(([item, porBodega]) => [item, [...porBodega.values()]]));
   }
 
   /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */

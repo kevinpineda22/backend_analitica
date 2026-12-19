@@ -4,11 +4,13 @@ import { desglosar, ErrorCalculo, sugerir } from "./calculo.js";
 
 /**
  * Tiendas que se liquidan acá: la lista que cobra y su bodega (medido en ventas_pdv_detalle,
- * 2026-12-15). Villahermosa (lista P02, bodega 00201) tiene caja, pero Compras pidió
- * dejarla fuera: ni se le leen ni se le publican precios, y sus compras y ventas no cuentan.
+ * 2026-12-15). Una tienda con `negocio` se liquida solo en esa unidad de negocio, y solo ahí
+ * cuentan sus compras para el costo: Villahermosa queda fuera de Fruver y Abarrotes, pero en
+ * Carnes es la segunda que más vende y compra (Compras, 2026-12-18).
  */
 export const SEDES = Object.freeze([
   { lista: "P01", bodega: "PV001", nombre: "Copacabana Principal" },
+  { lista: "P02", bodega: "00201", nombre: "Villahermosa", negocio: "Carnes" },
   { lista: "P03", bodega: "00301", nombre: "Girardota Parque" },
   { lista: "P04", bodega: "00401", nombre: "Girardota Llano" },
   { lista: "P05", bodega: "00501", nombre: "Carnes Barbosa" },
@@ -19,7 +21,21 @@ export const SEDES = Object.freeze([
   { lista: "P12", bodega: "01201", nombre: "Machado" },
 ]);
 
-export const BODEGAS_FUERA = Object.freeze(["00201"]);
+/** Las tiendas en que se liquida un producto de ese negocio. */
+export const sedesDel = (negocio, sedes = SEDES) => sedes.filter((s) => !s.negocio || s.negocio === negocio);
+
+/** Bodegas cuyas compras no cuentan para el costo de un producto de ese negocio. */
+export const bodegasFueraDel = (negocio) => SEDES.filter((s) => s.negocio && s.negocio !== negocio).map((s) => s.bodega);
+
+/** Bodegas que solo cuentan en Carnes (para la consulta de todas las últimas compras). */
+export const BODEGAS_SOLO_CARNES = Object.freeze(SEDES.filter((s) => s.negocio === "Carnes").map((s) => s.bodega));
+
+/** De las compras en vivo de un producto (la última de cada bodega), la última que cuenta para su negocio. */
+export function ultimaCompraViva(compras, negocio) {
+  const fuera = bodegasFueraDel(negocio);
+  return (compras ?? []).filter((c) => !fuera.includes(c.bodega))
+    .reduce((ultima, c) => (!ultima || c.fecha > ultima.fecha || (c.fecha === ultima.fecha && c.orden > ultima.orden) ? c : ultima), null);
+}
 
 /** Reglas de arranque (las de Kevin, con el redondeo a $50 que ya usan los precios). Sin aprobar por compras. */
 const POLITICA_FRUVER = { margen: 30, minimo: 18, redondeo: 50 };
