@@ -520,7 +520,14 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   async function etiquetas(pedida) {
     const fechas = await bd.consultarFechasDeCambio(pool, sumarDias(hoy(), -7));
     const fecha = fechas.includes(pedida) ? pedida : fechas.find((f) => f >= hoy()) ?? fechas.at(-1) ?? null;
-    return { fechas, fecha, tiendas: fecha ? etiquetasPorTienda(await bd.consultarCambiosDelDia(pool, fecha)) : [] };
+    const tiendas = fecha ? etiquetasPorTienda(await bd.consultarCambiosDelDia(pool, fecha)) : [];
+    // Unidad de negocio y grupo de cada cambio: para mandar a los líderes solo lo de Fruver o de una categoría.
+    // Si el maestro no se puede leer, las etiquetas igual salen, sin esos filtros.
+    const items = [...new Set(tiendas.flatMap((t) => t.cambios.map((c) => c.item)))];
+    const maestro = new Map((items.length ? await productosDe({ items }).catch((error) => { log("[liquidador] etiquetas sin maestro:", error.message); return []; }) : [])
+      .map((p) => [p.item, p]));
+    for (const t of tiendas) for (const c of t.cambios) Object.assign(c, { negocio: maestro.get(c.item)?.negocio ?? null, grupo: maestro.get(c.item)?.grupo ?? null });
+    return { fechas, fecha, tiendas };
   }
 
   return { filtros, catalogo, lote, exactos, validarCompras, ficha, precios, publicar, verificar, etiquetas };

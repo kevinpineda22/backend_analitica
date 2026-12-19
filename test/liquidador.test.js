@@ -541,3 +541,14 @@ test("un solo permiso para consultar y publicar; sin él no se ve ni se publica 
     servidor.close();
   }
 });
+
+test("cada etiqueta trae su unidad de negocio y su grupo, para mandar solo lo de un negocio", async () => {
+  const productos = [{ item: "5051", descripcion: "KIWI KILO", grupo: "40-FRUTAS", subgrupo: null, proveedor: null, marca: null, negocio: "Fruver", unidad: "KL", tipo: "INVENTARIO 0%", descodificado: false, costoPromedio: 1, ultimoCosto: 1 }];
+  const linea = { lista: "P01", um: "KL", precio: 21000, precioAnterior: 18450 };
+  const pool = { query: async (sql) => ({ rows: /GROUP BY fecha_activacion/.test(sql) ? [{ fecha: "2026-12-16" }]
+    : /SELECT item, descripcion, lineas/.test(sql) ? [{ item: "5051", descripcion: "KIWI KILO", lineas: [linea] }, { item: "77", descripcion: "SIN MAESTRO", lineas: [linea] }]
+      : /FROM maestro/.test(sql) ? productos : [] }) };
+  const servicio = crearServicio({ pool, siesa: { leerComprasVivas: async () => new Map() }, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
+  const { tiendas } = await servicio.etiquetas();
+  assert.deepEqual(tiendas[0].cambios.map((c) => [c.item, c.negocio, c.grupo]), [["5051", "Fruver", "40-FRUTAS"], ["77", null, null]]);
+});
