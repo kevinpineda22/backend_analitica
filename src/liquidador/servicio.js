@@ -71,7 +71,8 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   const cargaCompras = () => recordar("carga", () => bd.consultarCargaCompras(pool));
   /** Una lectura pesada de la réplica: de la memoria, de la tabla que comparten las copias del servidor, o de cero. */
   const compartida = (clave, leer) => recordar(clave, async () => {
-    const marca = `${hoy()} ${(await cargaCompras())?.toISOString?.() ?? ""}`;
+    // También las tiendas: lo guardado con otra lista de tiendas no las trae a todas (Villahermosa en Carnes salió vacía, 2026-12-18).
+    const marca = `${hoy()} ${(await cargaCompras())?.toISOString?.() ?? ""} ${BODEGAS.join(",")}`;
     const avisar = (error) => { if (!sinTabla(error)) log("[liquidador] lectura compartida:", error.message); return null; };
     const guardada = await bd.consultarLectura(pool, clave, marca).catch(avisar);
     if (guardada) return guardada;

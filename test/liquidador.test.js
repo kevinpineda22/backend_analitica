@@ -485,6 +485,9 @@ test("una copia nueva del servidor usa lo que ya resumió otra, y sin la tabla s
   const siesa = { leerComprasVivas: async () => new Map() };
   const abrir = async (conTabla) => { pesadas = 0; await crearServicio({ pool: pool(conTabla), siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} }).catalogo({}); return pesadas; };
   assert.deepEqual([await abrir(true), await abrir(true), await abrir(false)], [3, 0, 3]);
+  // Lo que guardó una versión con otras tiendas no sirve, aunque sea del mismo día y la misma carga.
+  for (const [clave, g] of guardado) guardado.set(clave, { ...g, marca: g.marca.replace(/ \S+$/, " PV001,00301") });
+  assert.equal(await abrir(true), 3);
 });
 
 test("lo que no se vende ni se compra no se lista, pero buscándolo aparece, y con todos sus empaques", async () => {
