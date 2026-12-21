@@ -169,7 +169,7 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
   }
 
   /**
-   * Última compra de cada producto en cada bodega, en los días más recientes, en vivo. Es la consulta de María José, de
+   * Las compras de cada producto en los días más recientes, en vivo: la última de cada bodega, proveedor, día y costo. Es la consulta de María José, de
    * Compras (docs/CONSULTA_COSTOS_CONNEKTA.md): la base se carga una vez al día y lo de hoy llega mañana.
    */
   async function leerComprasVivas() {
@@ -191,13 +191,13 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
         ico: Math.round((Number(f.Vlr_imp_ICO) / factor) * 10000) / 10000,
         proveedor: texto(f.Proveedor).replace(/^\S+ - /, ""), um: texto(f.UM_inv), unidades: Number(f.Cantidad_inv) * factor,
       };
-      // La última de cada bodega: qué bodegas cuentan depende del negocio del producto (ultimaCompraViva).
+      // Qué bodegas cuentan depende del negocio del producto (ultimaCompraViva, comprasDe).
       const delItem = porItem.get(item) ?? new Map();
-      const previa = delItem.get(compra.bodega);
-      if (!previa || compra.fecha > previa.fecha || (compra.fecha === previa.fecha && compra.orden > previa.orden)) delItem.set(compra.bodega, compra);
+      const llave = `${compra.bodega}|${compra.proveedor}|${compra.fecha}|${Math.round(costo)}`;
+      if (!(delItem.get(llave)?.orden > compra.orden)) delItem.set(llave, compra);
       porItem.set(item, delItem);
     }
-    return new Map([...porItem].map(([item, porBodega]) => [item, [...porBodega.values()]]));
+    return new Map([...porItem].map(([item, compras]) => [item, [...compras.values()]]));
   }
 
   /** Lee un tramo de fechas [desde, hasta) completo, partiéndolo si llena la página. */

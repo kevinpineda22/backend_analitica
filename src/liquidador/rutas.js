@@ -45,9 +45,9 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
   router.get("/filtros", responder("No fue posible consultar los filtros.", (r) => servicio.filtros(r.query)));
   router.get("/items", responder("No fue posible consultar el catálogo.", (r) => servicio.catalogo(r.query)));
   router.get("/compras", responder("No fue posible consultar las compras.", (r) => servicio.validarCompras(r.query)));
-  router.get("/lote", responder("No fue posible preparar la liquidación.", (r) => servicio.lote(leerItems(r.query.items, LOTE_POR_PEDIDO))));
+  router.get("/lote", responder("No fue posible preparar la liquidación.", (r) => servicio.lote(leerItems(r.query.items, LOTE_POR_PEDIDO), r.query.tienda)));
   router.get("/precios", responder("No fue posible consultar los precios.", (r) => servicio.exactos(leerItems(r.query.items, EXACTOS_POR_PEDIDO))));
-  router.get("/items/:item", responder("No fue posible consultar el producto.", (r) => servicio.ficha(itemDe(r))));
+  router.get("/items/:item", responder("No fue posible consultar el producto.", (r) => servicio.ficha(itemDe(r), r.query.tienda)));
   router.get("/items/:item/precios", responder("No fue posible consultar los precios.", (r) =>
     servicio.precios(itemDe(r), { sedes: leerTiendas(r.query.tienda) })));
 

@@ -39,7 +39,8 @@ export function ultimaCompraViva(compras, negocio) {
 
 /** Reglas de arranque (las de Kevin, con el redondeo a $50 que ya usan los precios). Sin aprobar por compras. */
 const POLITICA_FRUVER = { margen: 30, minimo: 18, redondeo: 50 };
-const POLITICA_CARNES = { margen: 28, minimo: 18, redondeo: 50 };
+// Carnes en 21 y no en 28: lo pidió Compras (2026-12-21).
+const POLITICA_CARNES = { margen: 21, minimo: 18, redondeo: 50 };
 const POLITICA_GENERAL = { margen: 22, minimo: 12, redondeo: 50 };
 
 export function politicaInicial(grupo) {
@@ -176,6 +177,63 @@ export function costoVigente(maestro, compras, viva = null) {
     ico: ultima?.ico ?? 0,
     compra: ultima,
   };
+}
+
+/* ── Costos por tienda y por proveedor ─────────────────────────────────────── */
+
+/** Lo que dice qué compra es: dos renglones iguales del mismo día son la misma. */
+const llaveCompra = (c) => `${c.bodega}|${c.proveedor}|${c.fecha}|${Math.round(c.costo)}`;
+
+/** Las compras recientes de la base más las que SIESA ya tiene, sin repetir y de la más nueva a la más vieja. */
+export function juntarCompras(guardadas = [], vivas = []) {
+  const enVivo = [...(vivas ?? [])].sort((a, b) => b.orden - a.orden);
+  const vistas = new Set(enVivo.map(llaveCompra));
+  // El orden es estable: el mismo día, lo leído en vivo va antes, y lo de la base ya viene ordenado.
+  return [...enVivo, ...guardadas.filter((c) => !vistas.has(llaveCompra(c)))].sort((a, b) => b.fecha.localeCompare(a.fecha));
+}
+
+/**
+ * Las compras que cuentan para un producto de ese negocio; con `sedes`, solo las que llegaron a esas tiendas.
+ * Una bodega que no es de ninguna tienda es el CEDI (PV009), por donde entra casi todo el Fruver: surte a todas.
+ */
+export function comprasDe(compras, negocio, sedes = null) {
+  const fuera = bodegasFueraDel(negocio);
+  return compras.filter((c) => !fuera.includes(c.bodega)
+    && (!sedes || sedes.some((s) => s.bodega === c.bodega) || !SEDES.some((s) => s.bodega === c.bodega)));
+}
+
+/** El costo por unidad de cada tienda, `{ P01: 1200 }`: su última compra (o la del CEDI). La que no compró no aparece. */
+export const costoPorTienda = (compras, negocio) => Object.fromEntries(sedesDel(negocio).flatMap((s) => {
+  const costo = comprasDe(compras, negocio, [s])[0]?.costo;
+  return costo ? [[s.lista, costo]] : [];
+}));
+
+const DIAS_COSTOS = 7;
+/** Por debajo de 1 % la diferencia es de redondeo de la factura. */
+const DIFERENCIA_COSTOS = 1.01;
+
+/**
+ * Los distintos costos con que entró un producto: lo último de cada proveedor en cada bodega, en los 7 días
+ * anteriores a la última compra. Vacío si todos costaron lo mismo. `compras` va de la más nueva a la más vieja.
+ */
+export function costosDistintos(compras) {
+  if (!compras.length) return [];
+  const desde = sumarDias(compras[0].fecha, 1 - DIAS_COSTOS);
+  const ultimoDia = new Map();
+  const costos = new Map();
+  for (const c of compras) {
+    const origen = `${c.bodega}|${c.proveedor}`;
+    if (c.fecha < desde || c.fecha < (ultimoDia.get(origen) ?? "")) continue;
+    ultimoDia.set(origen, c.fecha);
+    const llave = `${c.proveedor}|${Math.round(c.costo)}`;
+    const lugar = SEDES.find((s) => s.bodega === c.bodega)?.nombre ?? "CEDI";
+    const previo = costos.get(llave);
+    if (!previo) costos.set(llave, { proveedor: c.proveedor, costo: c.costo, ico: c.ico, fecha: c.fecha, lugares: [lugar] });
+    else if (!previo.lugares.includes(lugar)) previo.lugares.push(lugar);
+  }
+  const lista = [...costos.values()];
+  const valores = lista.map((c) => c.costo);
+  return Math.max(...valores) >= Math.min(...valores) * DIFERENCIA_COSTOS ? lista : [];
 }
 
 /** Cambio de costo que ya vale la pena mirar: 2 % distinto del de la compra anterior. */
@@ -343,7 +401,8 @@ export function leerPublicacion(cuerpo, hoy) {
     if (precioAnterior !== null && !(typeof precioAnterior === "number" && precioAnterior > 0)) throw new ErrorSolicitud(`El precio anterior de ${llave} no es válido.`);
     return { lista: sede.lista, um, precio: l.precio, ico: Math.round(ico * 100) / 100, precioAnterior };
   });
-  return { id, item, fechaActivacion: fecha, motivo: texto(cuerpo.motivo).slice(0, 500), lineas };
+  // `bajoCosto`: la persona vio la alerta de que hay precios por debajo del costo y siguió.
+  return { id, item, fechaActivacion: fecha, motivo: texto(cuerpo.motivo).slice(0, 500), bajoCosto: cuerpo.bajoCosto === true, lineas };
 }
 
 export function leerPolitica(cuerpo) {

@@ -49,6 +49,7 @@ export function desglosar({ precio, costo, iva, ico = 0 }) {
 /**
  * Precio de venta que cumple el objetivo, redondeado hacia ARRIBA: redondear
  * hacia abajo dejaría el margen por debajo de lo pedido.
+ * Un margen negativo es un precio por debajo del costo: se permite, con alerta en la pantalla (Compras, 2026-12-21).
  * @param {"margen"|"recargo"} metodo margen = % sobre la venta; recargo = % sobre el costo.
  */
 export function sugerir({ costo, iva, ico = 0, metodo = "margen", objetivo, redondeo = 50 }) {
@@ -60,7 +61,7 @@ export function sugerir({ costo, iva, ico = 0, metodo = "margen", objetivo, redo
   if (consumo >= c) throw new ErrorCalculo("El ICO es mayor que el costo: revise el valor del impuesto.");
   let sinIva;
   if (metodo === "margen") {
-    sinIva = c / (1 - numero(objetivo, "Margen objetivo", { max: 95 }) / 100);
+    sinIva = c / (1 - numero(objetivo, "Margen objetivo", { min: -500, max: 95 }) / 100);
   } else if (metodo === "recargo") {
     sinIva = c * (1 + numero(objetivo, "Recargo", { max: 1000 }) / 100);
   } else {

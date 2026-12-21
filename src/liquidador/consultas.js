@@ -133,6 +133,31 @@ export async function consultarUltimasCompras(pool, bodegasSoloCarnes) {
   return rows;
 }
 
+/**
+ * Compras desde `desde` para saber el costo de cada tienda y de cada proveedor: los dos últimos días de compra de cada
+ * bodega y todo lo de la última semana del producto. Son unas 50.000 filas: van como listas, con los proveedores aparte.
+ * `filas`: [item, bodega, posición del proveedor, fecha, documento, costo, ICO], de la más nueva a la más vieja.
+ */
+export async function consultarComprasPorTienda(pool, desde) {
+  const { rows } = await pool.query(`
+    SELECT item, bodega, proveedor, dia::text AS fecha, documento, costo::float8, ico::float8 FROM (
+      SELECT DISTINCT ON (item, bodega, proveedor, dia, ROUND(costo)) * FROM (
+        SELECT id, item::text AS item, BTRIM(bodega) AS bodega, BTRIM(razon_social_proveedor) AS proveedor, fecha::date AS dia, documento,
+               ROUND(((valor_bruto_local - COALESCE(valor_dsctos_local, 0) + COALESCE(vlr_imp_ico, 0) + COALESCE(vlr_imp_ibuaa, 0) + COALESCE(vlr_imp_ipcu, 0)) / cantidad)::numeric, 2) AS costo,
+               ROUND((COALESCE(vlr_imp_ico, 0) / cantidad)::numeric, 4) AS ico,
+               DENSE_RANK() OVER (PARTITION BY item, bodega ORDER BY fecha::date DESC) AS orden, MAX(fecha::date) OVER (PARTITION BY item) AS ultima
+        FROM ${ESQUEMA}.compras WHERE ${COMPRA_VALIDA} AND fecha >= $1::date
+      ) c WHERE orden <= 2 OR dia > ultima - 7
+      ORDER BY item, bodega, proveedor, dia, ROUND(costo), id DESC
+    ) d ORDER BY dia DESC, id DESC`, [desde]);
+  const posiciones = new Map();
+  const filas = rows.map((c) => {
+    if (!posiciones.has(c.proveedor)) posiciones.set(c.proveedor, posiciones.size);
+    return [c.item, c.bodega, posiciones.get(c.proveedor), c.fecha, c.documento, c.costo, c.ico];
+  });
+  return { proveedores: [...posiciones.keys()], filas };
+}
+
 /** Hasta cuándo están cargadas las compras en la base. La hora se guarda en la de Colombia, sin zona: leída tal cual, en Vercel (UTC) daba 5 horas menos. */
 export async function consultarCargaCompras(pool) {
   const { rows } = await pool.query(`SELECT ultima_sync AT TIME ZONE 'America/Bogota' AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo = 'compras'`);
