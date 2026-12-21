@@ -164,6 +164,12 @@ export function resumirCompra(c) {
  * vieja; `viva` es la última que SIESA ya tiene y puede no estar en la base. Un producto
  * que nunca se compró (los transformados) se queda con el costo del maestro.
  */
+/**
+ * Un producto recién creado que todavía no se compra cuesta 0: el maestro trae a veces un costo de relleno
+ * ($1) que inventaría márgenes. Sin costo no hay margen ni sugerido; el precio se escribe a mano.
+ */
+export const costoDeNuevo = (producto, costo) => (producto.nuevo && !costo.ultimaCompra ? { ...costo, ultimoCosto: 0 } : costo);
+
 export function costoVigente(maestro, compras, viva = null) {
   const guardada = compras[0] ?? null;
   const ultima = viva && (!guardada || (viva.fecha >= guardada.fecha && viva.documento !== guardada.documento))

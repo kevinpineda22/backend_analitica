@@ -3,7 +3,7 @@
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
-  agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
+  agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoDeNuevo, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
   juntarCompras, leerTiendas, liquidar, ordenar, politicaDe, politicaInicial, precioDeHoy, precioEnTienda, preciosPorUnidad, presentacionesDe, resumirCompra, SEDES, sedesDel, sumarDias, texto, ultimaCompraViva, validarCompra,
 } from "./reglas.js";
 import { armarPlano, enTandas } from "./siesa.js";
@@ -202,7 +202,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const sedes = tiendasDe(pedido.tienda);
     return filas.map(({ tipo, costoPromedio, ultimoCosto, ...p }) => {
       const recientes = juntarCompras(porTienda.get(p.item), vivas?.get(p.item));
-      const general = costoVigente({ costoPromedio, ultimoCosto }, compras.get(p.item) ?? [], ultimaCompraViva(vivas?.get(p.item), p.negocio));
+      const general = costoDeNuevo(p, costoVigente({ costoPromedio, ultimoCosto }, compras.get(p.item) ?? [], ultimaCompraViva(vivas?.get(p.item), p.negocio)));
       return {
         ...p, iva: ivaDelTipo(tipo), recientes, costoGeneral: general.ultimoCosto, ...costoSegun(general, recientes, p.negocio, sedes),
         ventas: ventas.get(p.item) ?? [], politica: politicaDe(politicas, p.grupo),
@@ -218,7 +218,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return productos.filter((p) => {
       const suyas = sedesDel(p.negocio, sedes);
       return [...(ventas.get(p.item) ?? []), ...p.ventas.map((v) => v.bodega)].some((b) => suyas.some((s) => s.bodega === b))
-        || (todas && p.ultimaCompra >= desde);
+        || (todas && p.ultimaCompra >= desde) || (p.nuevo && !p.ventas.length && suyas.length > 0);
     });
   }
 
@@ -248,7 +248,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const [filas, porTienda, vivas] = await Promise.all([bd.consultarCompras(pool, producto.item, bodegasFueraDel(producto.negocio)), comprasPorTienda(), comprasVivas()]);
     const compras = filas.map(resumirCompra);
     const recientes = juntarCompras(porTienda.get(producto.item), vivas?.get(producto.item));
-    const { compra, ...general } = costoVigente(producto, compras, ultimaCompraViva(vivas?.get(producto.item), producto.negocio));
+    const { compra, ...general } = costoDeNuevo(producto, costoVigente(producto, compras, ultimaCompraViva(vivas?.get(producto.item), producto.negocio)));
     const { compra: _compra, ico: _ico, ...costo } = costoSegun(general, recientes, producto.negocio, sedes);
     return {
       costoTiendas: costoPorTienda(recientes, producto.negocio), costoGeneral: general.ultimoCosto,
@@ -328,7 +328,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
         }));
         return {
           producto: {
-            item: p.item, descripcion: p.descripcion, grupo: p.grupo, unidad: p.unidad, activo: true, descodificado: p.descodificado, iva: p.iva,
+            item: p.item, descripcion: p.descripcion, grupo: p.grupo, unidad: p.unidad, activo: true, descodificado: p.descodificado, nuevo: p.nuevo, iva: p.iva,
             ultimoCosto: p.ultimoCosto, ultimaCompra: p.ultimaCompra, costoAnterior: p.costoAnterior, compraAnterior: p.compraAnterior, costoAjeno: p.costoAjeno,
           },
           costos: costosDistintos(comprasDe(p.recientes, p.negocio, elegidas)), costoTiendas: costoPorTienda(p.recientes, p.negocio), costoGeneral: p.costoGeneral,
@@ -487,7 +487,8 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     if (!producto.activo) throw new ErrorSolicitud("El producto está inactivo en SIESA.");
     if (producto.iva == null) throw new ErrorSolicitud("SIESA no indica el IVA de este producto. Corrija el tipo de inventario antes de publicar.");
     const costo = producto.ultimoCosto;
-    if (!(costo > 0)) throw new ErrorSolicitud("El producto no tiene costo en SIESA: no se puede comprobar el margen.");
+    // Un producto recién creado sale con costo 0: se le pone el primer precio sin margen que comprobar.
+    if (!(costo > 0) && !producto.nuevo) throw new ErrorSolicitud("El producto no tiene costo en SIESA: no se puede comprobar el margen.");
 
     const ico = await leerIco(producto, compras);
     const tieneIco = ico.compra || Object.values(ico.caja).some((v) => v > 0);
@@ -508,9 +509,9 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       if (vigente !== l.precioAnterior) cambiaron.push(llave);
       // Cada tienda contra su propio costo: el precio pudo pensarse con el de otra.
       const suyo = costoTiendas[l.lista] ?? costo;
-      const cuenta = desglosar({ precio: l.precio, costo: suyo * factor, iva: producto.iva, ico: l.ico });
-      if (cuenta.utilidad < 0) bajoCosto.push(`${llave}: cuesta ${pesos(suyo * factor)}`);
-      return { ...l, nombre: SEDES.find((s) => s.lista === l.lista).nombre, factor, margen: cuenta.margen };
+      const cuenta = suyo > 0 ? desglosar({ precio: l.precio, costo: suyo * factor, iva: producto.iva, ico: l.ico }) : null;
+      if (cuenta?.utilidad < 0) bajoCosto.push(`${llave}: cuesta ${pesos(suyo * factor)}`);
+      return { ...l, nombre: SEDES.find((s) => s.lista === l.lista).nombre, factor, margen: cuenta?.margen ?? null };
     });
     if (cambiaron.length) throw new ErrorSolicitud(`El precio cambió en SIESA mientras liquidaba (${cambiaron.join(", ")}). Actualice los precios y revise de nuevo.`, 409);
     // Se permite, pero nunca sin que la persona haya visto la alerta: el costo pudo subir mientras liquidaba. (Un motivo escrito también vale: así lo manda la versión anterior de la pantalla.)

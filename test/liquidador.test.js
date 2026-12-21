@@ -3,7 +3,7 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
+import { comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoDeNuevo, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTA_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
@@ -68,6 +68,10 @@ test("el costo es la última compra, aunque SIESA la tenga y la base todavía no
   assert.deepEqual(de(compras, { fecha: "2026-12-12", documento: "DSE-1", costo: 5001 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de(compras, { fecha: "2026-12-11", documento: "DSE-9", costo: 1 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de([]), [3600, null, null, 0]); // nunca se compró: el del maestro
+  // Recién creado y sin compras: 0, no el costo de relleno del maestro.
+  assert.equal(costoDeNuevo({ nuevo: true }, costoVigente({ ultimoCosto: 1 }, [])).ultimoCosto, 0);
+  assert.equal(costoDeNuevo({ nuevo: true }, costoVigente(maestro, compras)).ultimoCosto, 5000);
+  assert.equal(costoDeNuevo({ nuevo: false }, costoVigente({ ultimoCosto: 1 }, [])).ultimoCosto, 1);
 });
 
 test("margen actual y sugerido: los mismos números del Excel de Compras (2026-12-15)", () => {
