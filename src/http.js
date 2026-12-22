@@ -31,12 +31,12 @@ export function validarPeriodo(request, response) {
   return { desde, hasta };
 }
 
-export function respuestaError(response, error, mensaje) {
+export function respuestaError(response, error, mensaje, siTarda = "Intente con un periodo más corto.") {
   console.error(mensaje, error.message);
   response.status(esTimeout(error) ? 503 : 500).json({
     ok: false,
     error: esTimeout(error)
-      ? "PostgreSQL tardo demasiado en responder. Intenta un periodo mas corto."
+      ? `La base de datos tardó demasiado en responder. ${siTarda}`
       : mensaje,
   });
 }

@@ -204,6 +204,7 @@ export async function consultarCompras(pool, item, bodegasFuera) {
  */
 export async function consultarIcoCaja(pool, item) {
   const cliente = await pool.connect();
+  let falla;
   try {
     // SET LOCAL dentro de la transacción: un SET suelto queda pegado en el pooler.
     await cliente.query("BEGIN READ ONLY");
@@ -217,10 +218,11 @@ export async function consultarIcoCaja(pool, item) {
     await cliente.query("COMMIT");
     return rows;
   } catch (error) {
-    await cliente.query("ROLLBACK").catch(() => {});
+    // Si ni el ROLLBACK responde, la conexión no sirve más: se descarta en vez de devolverla.
+    await cliente.query({ text: "ROLLBACK", query_timeout: 5000 }).catch((sinRespuesta) => { falla = sinRespuesta; });
     throw error;
   } finally {
-    cliente.release();
+    cliente.release(falla);
   }
 }
 

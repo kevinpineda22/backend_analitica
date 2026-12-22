@@ -55,7 +55,7 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
         return response.status(502).json({ ok: false, error: error.message });
       }
       if (error?.code === "42P01" || error?.code === "3F000") return response.status(503).json({ ok: false, error: NO_INSTALADO });
-      return respuestaError(response, error, mensaje);
+      return respuestaError(response, error, mensaje, "Intente de nuevo en un momento.");
     }
   };
 

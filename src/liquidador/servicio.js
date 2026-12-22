@@ -1,5 +1,6 @@
 /* El flujo del liquidador: armar la ficha, publicar y comprobar que quedó. */
 
+import { waitUntil } from "@vercel/functions";
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
@@ -69,7 +70,8 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     if (guardada && guardada.de === de && ahora() - guardada.leida <= vigencia) return guardada.valor;
     const propia = { valor: leer(), leida: ahora(), de };
     memoria.set(llave, propia);
-    propia.valor.catch(() => { if (memoria.get(llave) === propia) memoria.delete(llave); });
+    // Si la respuesta sale antes de que esto termine, Vercel no pausa la instancia con la lectura a medias.
+    waitUntil(propia.valor.catch(() => { if (memoria.get(llave) === propia) memoria.delete(llave); }));
     return propia.valor;
   }
 
@@ -117,7 +119,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     if (guardada) return guardada;
     const datos = await leer();
     // Sin esperar a que se guarde: con la conexión ocupada, eso tarda más que la lectura.
-    bd.guardarLectura(pool, clave, marca, datos).catch(avisar);
+    waitUntil(bd.guardarLectura(pool, clave, marca, datos).catch(avisar));
     return datos;
   }
   /**

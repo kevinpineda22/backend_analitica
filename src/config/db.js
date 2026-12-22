@@ -1,7 +1,8 @@
 import process from "node:process";
-import pg from "pg";
+import { attachDatabasePool } from "@vercel/functions";
+import { PoolVivo } from "./poolVivo.js";
 
-const { Pool } = pg;
+const TOPE_CONSULTA_MS = Number(process.env.POSTGRES_STATEMENT_TIMEOUT || 55000);
 
 export const postgresConfigurado = [
   "POSTGRES_HOST",
@@ -19,7 +20,7 @@ export const postgresConfigurado = [
    grande con "Todo") el segundo pedido fallaba con "timeout exceeded when
    trying to connect", que el front muestra como "PostgreSQL tardó demasiado".
    Ahora espera lo mismo que una consulta puede durar. */
-export const pool = new Pool({
+export const pool = new PoolVivo({
   host: process.env.POSTGRES_HOST,
   port: Number(process.env.POSTGRES_PORT || 5432),
   database: process.env.POSTGRES_DATABASE || "postgres",
@@ -29,12 +30,18 @@ export const pool = new Pool({
     ? { rejectUnauthorized: false }
     : false,
   max: 1,
-  connectionTimeoutMillis: Number(process.env.POSTGRES_STATEMENT_TIMEOUT || 55000),
-  idleTimeoutMillis: 30000,
-  statement_timeout: Number(process.env.POSTGRES_STATEMENT_TIMEOUT || 55000),
+  connectionTimeoutMillis: TOPE_CONSULTA_MS,
+  // Corto: Vercel espera a que se cierre la conexión libre antes de pausar la instancia (attachDatabasePool).
+  idleTimeoutMillis: 5000,
+  keepAlive: true,
+  statement_timeout: TOPE_CONSULTA_MS,
+  // El tope de arriba lo aplica el servidor: si la conexión murió, no llega nunca. Este lo aplica el proceso.
+  query_timeout: TOPE_CONSULTA_MS + 5000,
   options: "-c max_parallel_workers_per_gather=0",
   application_name: "merkahorro_powerbi_api",
 });
+
+attachDatabasePool(pool);
 
 pool.on("error", (error) => {
   console.error("Conexion inactiva de PostgreSQL terminada:", error.message);
