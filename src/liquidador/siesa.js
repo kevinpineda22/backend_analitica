@@ -99,6 +99,9 @@ function detalleRechazo(cuerpo) {
     : texto(e))).filter(Boolean).join(" · ").slice(0, 800) || "SIESA no dio detalle.";
 }
 
+/** Días por consulta al leer los productos creados: son unos 75 al mes. */
+const DIAS_CREADOS = 20;
+
 export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, esperar = (ms) => new Promise((r) => { setTimeout(r, ms); }) } = {}) {
   const idCompania = () => env.CONNEKTA_ID_COMPANIA || "7375";
   const credenciales = () => ({ conniKey: env.CONNI_KEY || "", conniToken: env.CONNI_TOKEN || "" });
@@ -317,6 +320,24 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       .sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um))]));
   }
 
+  /** Los productos creados en SIESA desde ese día: `Map(item → "2026-12-21T17:08")`. La réplica no guarda la fecha de creación. */
+  async function leerCreados(desde, hoy) {
+    // La página trae pocas filas y paginar puede repetir: se lee por tramos de días, y el que se llena se parte.
+    const tramo = async (inicio, fin) => {
+      const filas = await leer("API_v2_Items", `f120_fecha_creacion>=''${fechaDe(inicio)}'' and f120_fecha_creacion<''${fechaDe(fin)}''`);
+      if (filas.length < FILAS_PAGINA) return filas;
+      const dias = Math.round((fin - inicio) / DIA);
+      if (dias <= 1) throw new ErrorSiesa("SIESA tiene demasiados productos creados en un mismo día.");
+      const medio = inicio + Math.floor(dias / 2) * DIA;
+      return (await Promise.all([tramo(inicio, medio), tramo(medio, fin)])).flat();
+    };
+    const [inicio, fin] = [Date.parse(`${desde}T00:00:00Z`), Date.parse(`${hoy}T00:00:00Z`) + DIA];
+    const tramos = [];
+    for (let d = inicio; d < fin; d += DIAS_CREADOS * DIA) tramos.push([d, Math.min(d + DIAS_CREADOS * DIA, fin)]);
+    const filas = (await Promise.all(tramos.map((t) => tramo(...t)))).flat();
+    return new Map(filas.filter((f) => Number(f.f120_id_cia ?? 1) === 1).map((f) => [String(f.f120_id), texto(f.f120_fecha_creacion).slice(0, 16)]));
+  }
+
   /** Costo promedio y existencia por bodega, en vivo (t400). */
   async function leerCostosBodega(item) {
     const filas = await leer("API_v2_Inventarios_InvFecha", `f120_id=${item}`);
@@ -362,5 +383,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerUnidadesDe, leerCostosBodega, publicar };
+  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerUnidadesDe, leerCostosBodega, leerCreados, publicar };
 }

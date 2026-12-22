@@ -3,7 +3,7 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoDeNuevo, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
+import { comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTA_LIQUIDADOR } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
@@ -68,10 +68,11 @@ test("el costo es la última compra, aunque SIESA la tenga y la base todavía no
   assert.deepEqual(de(compras, { fecha: "2026-12-12", documento: "DSE-1", costo: 5001 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de(compras, { fecha: "2026-12-11", documento: "DSE-9", costo: 1 }), [5000, "2026-12-12", 4000, 10]);
   assert.deepEqual(de([]), [3600, null, null, 0]); // nunca se compró: el del maestro
-  // Recién creado y sin compras: 0, no el costo de relleno del maestro.
-  assert.equal(costoDeNuevo({ nuevo: true }, costoVigente({ ultimoCosto: 1 }, [])).ultimoCosto, 0);
-  assert.equal(costoDeNuevo({ nuevo: true }, costoVigente(maestro, compras)).ultimoCosto, 5000);
-  assert.equal(costoDeNuevo({ nuevo: false }, costoVigente({ ultimoCosto: 1 }, [])).ultimoCosto, 1);
+  // Sin compras: 0, no el costo de relleno del maestro. Un costo de verdad del maestro se respeta.
+  assert.equal(costoSinCompra(costoVigente({ ultimoCosto: 1 }, [])).ultimoCosto, 0);
+  assert.equal(costoSinCompra(costoVigente({}, [])).ultimoCosto, 0);
+  assert.equal(costoSinCompra(costoVigente(maestro, [])).ultimoCosto, 3600);
+  assert.equal(costoSinCompra(costoVigente(maestro, compras)).ultimoCosto, 5000);
 });
 
 test("margen actual y sugerido: los mismos números del Excel de Compras (2026-12-15)", () => {
@@ -138,6 +139,13 @@ test("el listado va de menor a mayor margen; sin dato después y lo liquidado al
   assert.deepEqual(nombres("-fecha"), ["bajo", "alto", "sin dato", "hecho"]);
   assert.deepEqual(nombres("producto"), ["alto", "bajo", "sin dato", "hecho"]);
   assert.deepEqual(nombres("constructor"), nombres("margen"));
+});
+
+test("al buscar un código va primero el que más coincide y, entre iguales, el creado más reciente", () => {
+  const p = (item, creado = null, extra) => ({ item, creado, descripcion: `P${item}`, margen: 1, ...extra });
+  const lista = [p("10030"), p("14500"), p("4512"), p("10045"), p("18045", "2026-12-21T17:08"), p("45", null, { liquidado: "2026-12-20" })];
+  assert.deepEqual(ordenar(lista, "coincidencia", "045").map((x) => x.item), ["45", "18045", "10045", "4512", "14500", "10030"]);
+  assert.deepEqual(ordenar([p("1"), p("2", "2026-12-20T10:00"), p("3", "2026-12-21T17:08")], "-creado").map((x) => x.item), ["3", "2", "1"]);
 });
 
 test("validar una compra: lo que deja el precio de caja contra el mínimo del grupo", () => {
@@ -295,6 +303,21 @@ test("todas las tiendas en una consulta; si no entran completas, lista por lista
   assert.deepEqual([s.P01.length, s.P03.length], [99, 99]);
 });
 
+test("los creados se leen por tramos de días, y el que llena la página se parte", async () => {
+  const pedidos = [];
+  const fila = (id, fecha, cia = 1) => ({ f120_id_cia: cia, f120_id: id, f120_fecha_creacion: `${fecha}T17:08:08.28` });
+  const siesa = crearSiesa({ env, fetchImpl: async (url) => {
+    const [, a, b] = /creacion>=''([\d-]+)'' and f120_fecha_creacion<''([\d-]+)''/.exec(new URL(url).searchParams.get("parametros"));
+    pedidos.push([a, b]);
+    const llena = a === "2026-12-01" && b === "2026-12-21";
+    const filas = llena ? Array.from({ length: 100 }, (_, i) => fila(i, a)) : b === "2026-12-23" ? [fila(18045, "2026-12-21"), fila(7, "2026-12-21", 2)] : [fila(Number(a.slice(-2)), a)];
+    return Response.json({ codigo: 0, detalle: { Table: filas } });
+  } });
+  const creados = await siesa.leerCreados("2026-12-01", "2026-12-22");
+  assert.deepEqual([...creados].sort(), [["1", "2026-12-01T17:08"], ["11", "2026-12-11T17:08"], ["18045", "2026-12-21T17:08"]]);
+  assert.equal(pedidos.length, 4);
+});
+
 test("si SIESA está ocupada (429) se espera y se insiste", async () => {
   const esperas = [];
   let n = 0;
@@ -364,7 +387,7 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
     envioActivo: () => envio,
     leerUnidades: async () => [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }],
     leerCostosBodega: async () => ({}),
-    leerComprasVivas: async () => { throw new Error("401"); }, // sin la consulta registrada se sigue con la base
+    leerCreados: async () => new Map(), leerComprasVivas: async () => { throw new Error("401"); }, // sin la consulta registrada se sigue con la base
     leerPrecios: async (_item, listas) => Object.fromEntries(listas.map((lista) => [lista, [
       { um: "P6", precio: vigente, desde: "2026-09-12", hasta: null, actualizado: "", id: 1 },
       ...(enviados.length && queda ? [{ um: "P6", precio: 19900, desde: "2026-12-16", hasta: null, actualizado: "", id: 2 }] : []),
@@ -381,6 +404,21 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
   const publicar = (o) => servicio.publicar(leerPublicacion(solicitud(o), HOY), { userId: "u1", email: "a@b.c" });
   return { publicar, servicio, guardadas, enviados, pool, siesa };
 }
+
+test("un producto sin compras ni precio recibe el primero en la tienda que se elija", async () => {
+  const m = montar();
+  const consultar = m.pool.query;
+  m.pool.query = async (sql, v) => {
+    if (/FROM maestro WHERE item = \$1/.test(sql)) return { rows: [{ item: "18045", descripcion: "COMBO AHORRADOR", grupo: null, negocio: "Carnes", tipo: "INVENTARIO CARNES EXENTO", activo: true, costoPromedio: null, ultimoCosto: null }] };
+    if (/merkahorro_siesa\.compras/.test(sql)) return { rows: [] };
+    return consultar(sql, v);
+  };
+  m.siesa.leerPrecios = async (_item, listas) => Object.fromEntries(listas.map((lista) => [lista, m.enviados.length ? [{ um: "UND", precio: 25000, desde: "2026-12-16", hasta: null, actualizado: "", id: 1 }] : []]));
+  const p = await m.publicar({ item: "18045", lineas: [{ lista: "P11", um: "UND", precio: 25000, ico: 0, precioAnterior: null }] });
+  assert.equal(p.estado, "confirmada");
+  assert.equal(m.enviados.length, 1);
+  assert.equal(p.lineas[0].margen, null);
+});
 
 test("un producto que no es de Carnes no se publica en Villahermosa, y no se manda nada", async () => {
   const m = montar();
@@ -494,7 +532,7 @@ function listado({ exacto = {}, porTienda = [] } = {}) {
   const fila = (um, precio, desde = "2026-01-01") => ({ lista: "P01", um, precio, desde, hasta: null, actualizado: "", id: 1 });
   const siesa = {
     envioActivo: () => true,
-    leerComprasVivas: async () => new Map(),
+    leerCreados: async () => new Map(), leerComprasVivas: async () => new Map(),
     leerUnidadesDe: async (items) => new Map(items.map((i) => [i, i === "2582" ? [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }, { um: "P24", factor: 24 }] : [{ um: "UND", factor: 1 }]])),
     leerCambios: async (items, _desde, { soloEmpaques } = {}) => new Map(items.map((i) => [i, soloEmpaques ? [fila("P24", 70000)] : []])),
     leerPrecios: async (item, listas) => { if (exacto[item]) throw exacto[item]; return Object.fromEntries(listas.map((l) => [l, l === "P01" ? [fila("UND", 3200), fila("P6", 18000)] : []])); },
@@ -524,7 +562,7 @@ test("una copia nueva del servidor usa lo que ya resumió otra, y sin la tabla s
     if (/resumen_item_mensual|ventas_pdv_detalle|merkahorro_siesa\.compras/.test(sql)) pesadas++;
     return { rows: [] };
   } });
-  const siesa = { leerComprasVivas: async () => new Map() };
+  const siesa = { leerCreados: async () => new Map(), leerComprasVivas: async () => new Map() };
   const abrir = async (conTabla) => { pesadas = 0; await crearServicio({ pool: pool(conTabla), siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} }).catalogo({}); return pesadas; };
   assert.deepEqual([await abrir(true), await abrir(true), await abrir(false)], [4, 0, 4]);
   // Lo que guardó una versión con otras tiendas no sirve, aunque sea del mismo día y la misma carga.
@@ -605,7 +643,7 @@ test("cada etiqueta trae su unidad de negocio y su grupo, para mandar solo lo de
   const pool = { query: async (sql) => ({ rows: /GROUP BY fecha_activacion/.test(sql) ? [{ fecha: "2026-12-16" }]
     : /SELECT item, descripcion, lineas/.test(sql) ? [{ item: "5051", descripcion: "KIWI KILO", lineas: [linea] }, { item: "77", descripcion: "SIN MAESTRO", lineas: [linea] }]
       : /FROM maestro/.test(sql) ? productos : [] }) };
-  const servicio = crearServicio({ pool, siesa: { leerComprasVivas: async () => new Map() }, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
+  const servicio = crearServicio({ pool, siesa: { leerCreados: async () => new Map(), leerComprasVivas: async () => new Map() }, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
   const { tiendas } = await servicio.etiquetas();
   assert.deepEqual(tiendas[0].cambios.map((c) => [c.item, c.negocio, c.grupo]), [["5051", "Fruver", "40-FRUTAS"], ["77", null, null]]);
 });

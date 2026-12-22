@@ -8,16 +8,17 @@ import { desglosar, ErrorCalculo, sugerir } from "./calculo.js";
  * cuentan sus compras para el costo: Villahermosa queda fuera de Fruver y Abarrotes, pero en
  * Carnes es la segunda que más vende y compra (Compras, 2026-12-18).
  */
+// `carniceria`: vende algo de los otros negocios, pero un producto nuevo de esos no se activa ahí por defecto.
 export const SEDES = Object.freeze([
   { lista: "P01", bodega: "PV001", nombre: "Copacabana Principal" },
   { lista: "P02", bodega: "00201", nombre: "Villahermosa", negocio: "Carnes" },
   { lista: "P03", bodega: "00301", nombre: "Girardota Parque" },
   { lista: "P04", bodega: "00401", nombre: "Girardota Llano" },
-  { lista: "P05", bodega: "00501", nombre: "Carnes Barbosa" },
+  { lista: "P05", bodega: "00501", nombre: "Carnes Barbosa", carniceria: true },
   { lista: "P06", bodega: "00601", nombre: "Las Vegas" },
   { lista: "P07", bodega: "00701", nombre: "Barbosa" },
   { lista: "P08", bodega: "00801", nombre: "San Juan" },
-  { lista: "P11", bodega: "01101", nombre: "Carnes López" },
+  { lista: "P11", bodega: "01101", nombre: "Carnes López", carniceria: true },
   { lista: "P12", bodega: "01201", nombre: "Machado" },
 ]);
 
@@ -165,10 +166,10 @@ export function resumirCompra(c) {
  * que nunca se compró (los transformados) se queda con el costo del maestro.
  */
 /**
- * Un producto recién creado que todavía no se compra cuesta 0: el maestro trae a veces un costo de relleno
+ * Un producto sin compras y sin costo cuesta 0, esté o no vendiéndose ya: el maestro trae a veces un costo de relleno
  * ($1) que inventaría márgenes. Sin costo no hay margen ni sugerido; el precio se escribe a mano.
  */
-export const costoDeNuevo = (producto, costo) => (producto.nuevo && !costo.ultimaCompra ? { ...costo, ultimoCosto: 0 } : costo);
+export const costoSinCompra = (costo) => (!costo.ultimaCompra && !(costo.ultimoCosto > 1) ? { ...costo, ultimoCosto: 0 } : costo);
 
 export function costoVigente(maestro, compras, viva = null) {
   const guardada = compras[0] ?? null;
@@ -247,6 +248,7 @@ const CAMBIOS = {
   subio: (p) => p.costoAnterior != null && p.ultimoCosto > p.costoAnterior * 1.02,
   bajo: (p) => p.costoAnterior != null && p.ultimoCosto < p.costoAnterior * 0.98,
   margen: (p) => p.margen != null && p.margen < p.minimo,
+  nuevos: (p) => Boolean(p.nuevo),
 };
 export const cumpleCambio = (producto, cambio) => !Object.hasOwn(CAMBIOS, texto(cambio)) || CAMBIOS[cambio](producto);
 
@@ -328,11 +330,22 @@ export const politicaDe = (politicas, grupo) => politicas[grupo] ?? politicaInic
 /** Órdenes del listado: uno por columna. Sin dato va al final en los dos sentidos. */
 const ORDENES = {
   producto: (p) => p.descripcion, fecha: (p) => p.ultimaCompra, costo: (p) => p.ultimoCosto && p.ultimoCosto * (p.factor ?? 1), precio: (p) => p.precio,
-  margen: (p) => p.margen, contribucion: (p) => p.contribucion, objetivo: (p) => p.objetivo, sugerido: (p) => p.sugerido,
+  margen: (p) => p.margen, contribucion: (p) => p.contribucion, objetivo: (p) => p.objetivo, sugerido: (p) => p.sugerido, creado: (p) => p.creado,
 };
 
-/** `orden`: el nombre de la columna; con "-" adelante, de mayor a menor. Lo ya liquidado cierra la lista. */
-export function ordenar(productos, orden) {
+/** Qué tanto coincide un producto con el código buscado: el mismo, termina así, empieza así, lo contiene, o solo está en el nombre. */
+export function coincidencia({ item }, q) {
+  const codigo = texto(q).replace(/^0+(?=\d)/, "");
+  if (item === codigo) return 0;
+  return item.endsWith(codigo) ? 1 : item.startsWith(codigo) ? 2 : item.includes(codigo) ? 3 : 4;
+}
+
+/** `orden`: el nombre de la columna; con "-" adelante, de mayor a menor. Lo ya liquidado cierra la lista.
+ * "coincidencia" es para buscar un código (`q`): primero el que más se parece y, entre iguales, el creado más reciente. */
+export function ordenar(productos, orden, q) {
+  if (texto(orden) === "coincidencia") {
+    return ordenar(productos).sort((a, b) => coincidencia(a, q) - coincidencia(b, q) || (b.creado ?? "").localeCompare(a.creado ?? ""));
+  }
   const [, signo, campo] = /^(-?)(\w+)$/.exec(texto(orden)) ?? [];
   const leer = Object.hasOwn(ORDENES, campo ?? "") ? ORDENES[campo] : ORDENES.margen;
   const sentido = signo ? -1 : 1;

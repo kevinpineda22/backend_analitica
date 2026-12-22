@@ -7,10 +7,6 @@ const ESQUEMA = "merkahorro_siesa";
 /* `dimitems` guarda una fila por REFERENCIA y quedan vivas las viejas: 27.641
    filas para 23.714 ítems, 724 con costos distintos entre sí (2026-12-15). Se
    toma la del último movimiento. El ítem viene con ceros a la izquierda. */
-/* SIESA numera los ítems en orden: los últimos 300 son los creados en unos tres meses (85 entre el 14 de
-   noviembre y el 21 de diciembre de 2026). Más atrás, lo que nunca se movió no es nuevo: es lo que no se vende. */
-const CODIGOS_NUEVOS = 300;
-const CODIGO = `(CASE WHEN LTRIM(BTRIM(item), '0') ~ '^[0-9]{1,9}$' THEN LTRIM(BTRIM(item), '0')::int END)`;
 const MAESTRO = `
   maestro AS (
     SELECT DISTINCT ON (LTRIM(BTRIM(item), '0'))
@@ -31,10 +27,9 @@ const MAESTRO = `
       COALESCE("EST-ESTADO", '') ILIKE 'ALM%' AS almacen,
       NULLIF(GREATEST(costopromuni, 0), 0)::float8 AS "costoPromedio",
       NULLIF(GREATEST(ultimocostounitario, 0), 0)::float8 AS "ultimoCosto",
-      -- Recién creado: ninguna de sus referencias se ha vendido ni comprado. Sin esto no sale en la lista,
-      -- que muestra lo que se mueve, y no se le puede poner su primer precio.
-      bool_and(fechaultimaventa IS NULL AND fechaultimacompra IS NULL) OVER (PARTITION BY LTRIM(BTRIM(item), '0'))
-        AND ${CODIGO} > MAX(${CODIGO}) OVER () - ${CODIGOS_NUEVOS} AS nuevo
+      -- Sin estrenar: ninguna de sus referencias se ha vendido ni comprado. Solo se usa si SIESA no dice cuándo se
+      -- creó (leerCreados). No se mira el código: Carnes crea con números bajos (18045, 2026-12-22).
+      bool_and(fechaultimaventa IS NULL AND fechaultimacompra IS NULL) OVER (PARTITION BY LTRIM(BTRIM(item), '0')) AS nuevo
     FROM ${ESQUEMA}.dimitems
     ORDER BY LTRIM(BTRIM(item), '0'),
       GREATEST(COALESCE(fechaultimaventa, '1900-01-01'), COALESCE(fechaultimaentrada, '1900-01-01'), COALESCE(fechaultimasalida, '1900-01-01')) DESC,
@@ -50,7 +45,9 @@ export async function consultarCatalogo(pool, filtros) {
   const palabras = texto(filtros.q).split(/\s+/).filter(Boolean).slice(0, 8);
   if (palabras.length === 1 && /^\d+$/.test(palabras[0])) {
     const codigo = usar(palabras[0].replace(/^0+(?=\d)/, ""));
-    donde.push(`(item = ${codigo} OR descripcion ILIKE '%' || ${codigo} || '%')`);
+    // «45» encuentra el 18045: quien busca se sabe el final del código. Con un solo dígito saldría medio maestro.
+    const enCodigo = palabras[0].length > 1 ? `item LIKE '%' || ${codigo} || '%'` : `item = ${codigo}`;
+    donde.push(`(${enCodigo} OR descripcion ILIKE '%' || ${codigo} || '%')`);
   } else {
     for (const p of palabras) donde.push(`descripcion ILIKE ${usar(`%${p.replace(/[\\%_]/g, "\\$&")}%`)}`);
   }

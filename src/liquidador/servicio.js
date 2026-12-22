@@ -3,7 +3,7 @@
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
-  agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoDeNuevo, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
+  agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
   juntarCompras, leerTiendas, liquidar, ordenar, politicaDe, politicaInicial, precioDeHoy, precioEnTienda, preciosPorUnidad, presentacionesDe, resumirCompra, SEDES, sedesDel, sumarDias, texto, ultimaCompraViva, validarCompra,
 } from "./reglas.js";
 import { armarPlano, enTandas } from "./siesa.js";
@@ -22,6 +22,8 @@ const TOPE_AL_DIA = 400;
 const ESPERA_AL_DIA_MS = 12_000;
 // Sin ventas en este mes ni en el anterior y sin compras en este plazo, un producto solo sale si se lo busca.
 const DIAS_COMPRA_ACTIVA = 60;
+/** Un producto creado hace menos de esto sale en la lista aunque no se haya movido. */
+const DIAS_NUEVO = 60;
 // Al buscar pocos productos se traen también sus presentaciones con precio que hace días no se venden.
 const TOPE_EMPAQUES = 40;
 const DIAS_EMPAQUES = 730;
@@ -68,6 +70,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
    */
   const comprasVivas = () => conTope(recordar("vivas", () => siesa.leerComprasVivas().catch((error) => {
     log("[liquidador] compras en vivo:", error.message);
+    return null;
+  })), null);
+  /** Los creados en los últimos días, con su fecha. null = SIESA no lo dijo: se usa «nunca vendido ni comprado». */
+  const creados = () => conTope(recordar("creados", () => siesa.leerCreados(sumarDias(hoy(), -DIAS_NUEVO), hoy()).catch((error) => {
+    log("[liquidador] productos creados:", error.message);
     return null;
   })), null);
   const cargaCompras = () => recordar("carga", () => bd.consultarCargaCompras(pool));
@@ -196,15 +203,16 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
 
   /** Productos del maestro con su costo, sus ventas y la regla de su grupo. */
   async function armar(pedido) {
-    const [filas, compras, porTienda, vivas, ventas, politicas, liquidados] = await Promise.all([
-      productosDe(pedido), comprasGuardadas(), comprasPorTienda(), comprasVivas(), ventasCaja(), bd.consultarPoliticas(pool), bd.consultarLiquidados(pool)]);
+    const [filas, recientesCreados, compras, porTienda, vivas, ventas, politicas, liquidados] = await Promise.all([
+      productosDe(pedido), creados(), comprasGuardadas(), comprasPorTienda(), comprasVivas(), ventasCaja(), bd.consultarPoliticas(pool), bd.consultarLiquidados(pool)]);
     const dias = agrupar(liquidados, (l) => l.item);
     const sedes = tiendasDe(pedido.tienda);
     return filas.map(({ tipo, costoPromedio, ultimoCosto, ...p }) => {
       const recientes = juntarCompras(porTienda.get(p.item), vivas?.get(p.item));
-      const general = costoDeNuevo(p, costoVigente({ costoPromedio, ultimoCosto }, compras.get(p.item) ?? [], ultimaCompraViva(vivas?.get(p.item), p.negocio)));
+      const general = costoSinCompra(costoVigente({ costoPromedio, ultimoCosto }, compras.get(p.item) ?? [], ultimaCompraViva(vivas?.get(p.item), p.negocio)));
       return {
-        ...p, iva: ivaDelTipo(tipo), recientes, costoGeneral: general.ultimoCosto, ...costoSegun(general, recientes, p.negocio, sedes),
+        ...p, nuevo: recientesCreados ? recientesCreados.has(p.item) : p.nuevo, creado: recientesCreados?.get(p.item) ?? null,
+        iva: ivaDelTipo(tipo), recientes, costoGeneral: general.ultimoCosto, ...costoSegun(general, recientes, p.negocio, sedes),
         ventas: ventas.get(p.item) ?? [], politica: politicaDe(politicas, p.grupo),
         publicados: Object.fromEntries((dias.get(p.item) ?? []).map((l) => [l.um, l.dia])),
       };
@@ -218,7 +226,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return productos.filter((p) => {
       const suyas = sedesDel(p.negocio, sedes);
       return [...(ventas.get(p.item) ?? []), ...p.ventas.map((v) => v.bodega)].some((b) => suyas.some((s) => s.bodega === b))
-        || (todas && p.ultimaCompra >= desde) || (p.nuevo && !p.ventas.length && suyas.length > 0);
+        || (todas && p.ultimaCompra >= desde) || (p.nuevo && suyas.length > 0);
     });
   }
 
@@ -248,7 +256,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const [filas, porTienda, vivas] = await Promise.all([bd.consultarCompras(pool, producto.item, bodegasFueraDel(producto.negocio)), comprasPorTienda(), comprasVivas()]);
     const compras = filas.map(resumirCompra);
     const recientes = juntarCompras(porTienda.get(producto.item), vivas?.get(producto.item));
-    const { compra, ...general } = costoDeNuevo(producto, costoVigente(producto, compras, ultimaCompraViva(vivas?.get(producto.item), producto.negocio)));
+    const { compra, ...general } = costoSinCompra(costoVigente(producto, compras, ultimaCompraViva(vivas?.get(producto.item), producto.negocio)));
     const { compra: _compra, ico: _ico, ...costo } = costoSegun(general, recientes, producto.negocio, sedes);
     return {
       costoTiendas: costoPorTienda(recientes, producto.negocio), costoGeneral: general.ultimoCosto,
@@ -281,7 +289,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return contarOpciones([...new Map(filas.map((p) => [p.item, p])).values()], pedido);
   }
 
-  const listar = async (pedido) => ordenar(await elegir(pedido, { alDia: true }), pedido.orden);
+  const listar = async (pedido) => ordenar(await elegir(pedido, { alDia: true }), pedido.orden, pedido.q);
 
   async function catalogo(pedido) {
     const filas = await listar(pedido);
@@ -292,7 +300,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     if (enPagina.some((p) => !p.alDia)) {
       await ponerAlDia(enPagina);
       const sedes = leerTiendas(pedido.tienda);
-      enPagina = ordenar(enPagina.map((p) => conPrecio(p, p, sedes)), pedido.orden);
+      enPagina = ordenar(enPagina.map((p) => conPrecio(p, p, sedes)), pedido.orden, pedido.q);
     }
     return {
       items: enPagina.map(({ compra: _compra, ventas: _ventas, politica: _politica, publicados: _publicados, recientes, ...p }) => ({ ...p, costos: costosDistintos(comprasDe(recientes, p.negocio, elegidas)) })),
@@ -328,7 +336,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
         }));
         return {
           producto: {
-            item: p.item, descripcion: p.descripcion, grupo: p.grupo, unidad: p.unidad, activo: true, descodificado: p.descodificado, nuevo: p.nuevo, iva: p.iva,
+            item: p.item, descripcion: p.descripcion, grupo: p.grupo, negocio: p.negocio, unidad: p.unidad, activo: true, descodificado: p.descodificado, nuevo: p.nuevo, iva: p.iva,
             ultimoCosto: p.ultimoCosto, ultimaCompra: p.ultimaCompra, costoAnterior: p.costoAnterior, compraAnterior: p.compraAnterior, costoAjeno: p.costoAjeno,
           },
           costos: costosDistintos(comprasDe(p.recientes, p.negocio, elegidas)), costoTiendas: costoPorTienda(p.recientes, p.negocio), costoGeneral: p.costoGeneral,
@@ -337,7 +345,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
           precios: {
             unidades: unidades.get(p.item),
             sedes: suyas.map((s) => ({
-              lista: s.lista, nombre: s.nombre,
+              lista: s.lista, nombre: s.nombre, carniceria: s.carniceria,
               precios: Object.fromEntries(unidades.get(p.item).flatMap(({ um }) => {
                 const precio = precioEnTienda({ ventas: p.ventas, cambios: recientes, um, dia }, s);
                 return precio ? [[um, precio]] : [];
@@ -487,8 +495,6 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     if (!producto.activo) throw new ErrorSolicitud("El producto está inactivo en SIESA.");
     if (producto.iva == null) throw new ErrorSolicitud("SIESA no indica el IVA de este producto. Corrija el tipo de inventario antes de publicar.");
     const costo = producto.ultimoCosto;
-    // Un producto recién creado sale con costo 0: se le pone el primer precio sin margen que comprobar.
-    if (!(costo > 0) && !producto.nuevo) throw new ErrorSolicitud("El producto no tiene costo en SIESA: no se puede comprobar el margen.");
 
     const ico = await leerIco(producto, compras);
     const tieneIco = ico.compra || Object.values(ico.caja).some((v) => v > 0);
@@ -509,6 +515,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       if (vigente !== l.precioAnterior) cambiaron.push(llave);
       // Cada tienda contra su propio costo: el precio pudo pensarse con el de otra.
       const suyo = costoTiendas[l.lista] ?? costo;
+      // Con costo 0 (todavía no se compra) se publica igual, sin margen que comprobar.
       const cuenta = suyo > 0 ? desglosar({ precio: l.precio, costo: suyo * factor, iva: producto.iva, ico: l.ico }) : null;
       if (cuenta?.utilidad < 0) bajoCosto.push(`${llave}: cuesta ${pesos(suyo * factor)}`);
       return { ...l, nombre: SEDES.find((s) => s.lista === l.lista).nombre, factor, margen: cuenta?.margen ?? null };
