@@ -3,6 +3,7 @@
 import { desglosar } from "./calculo.js";
 import * as bd from "./consultas.js";
 import {
+  cumpleBusqueda, exigeIco, productoProvisional,
   agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
   juntarCompras, leerTiendas, liquidar, ordenar, politicaDe, politicaInicial, precioDeHoy, precioEnTienda, preciosPorUnidad, presentacionesDe, resumirCompra, SEDES, sedesDel, sumarDias, texto, ultimaCompraViva, validarCompra,
 } from "./reglas.js";
@@ -11,6 +12,9 @@ import { armarPlano, enTandas } from "./siesa.js";
 const VIGENCIA_MS = 10 * 60_000;
 // Las compras de la base se cargan una vez al día y lo vendido se mira por mes: no hace falta releerlos tan seguido.
 const VIGENCIA_LARGA_MS = 60 * 60_000;
+/** Lo leído de una carga de la réplica sirve hasta la siguiente; esto es solo un tope. */
+const VIGENCIA_CARGA_MIN = 24 * 60;
+const CARGA_ASENTADA_MS = 20 * 60_000;
 export const POR_PAGINA = 25;
 const DIAS_VALIDACION = [1, 3, 7, 15, 30];
 /** Filtro del listado: costo de los últimos N días. */
@@ -22,6 +26,10 @@ const TOPE_AL_DIA = 400;
 const ESPERA_AL_DIA_MS = 12_000;
 // Sin ventas en este mes ni en el anterior y sin compras en este plazo, un producto solo sale si se lo busca.
 const DIAS_COMPRA_ACTIVA = 60;
+/** Los cambios de nombre se buscan en estos días: la réplica se actualiza a diario. */
+const DIAS_MODIFICADO = 2;
+/** Un código que no está se pregunta a SIESA; la respuesta vale esto, para no repetirla mientras se arma una misma pantalla. */
+const VIGENCIA_CODIGO_MS = 15_000;
 /** Un producto creado hace menos de esto sale en la lista aunque no se haya movido. */
 const DIAS_NUEVO = 60;
 // Al buscar pocos productos se traen también sus presentaciones con precio que hace días no se venden.
@@ -55,10 +63,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   // Lecturas grandes: se guardan un rato. Se guarda la PROMESA: la lista y los filtros
   // las piden a la vez y se hace una sola.
   const memoria = new Map();
-  function recordar(llave, leer, vigencia = VIGENCIA_MS) {
+  /** Con `de`, la llave guarda uno solo: el último `de` pedido. */
+  function recordar(llave, leer, vigencia = VIGENCIA_MS, de) {
     const guardada = memoria.get(llave);
-    if (guardada && ahora() - guardada.leida <= vigencia) return guardada.valor;
-    const propia = { valor: leer(), leida: ahora() };
+    if (guardada && guardada.de === de && ahora() - guardada.leida <= vigencia) return guardada.valor;
+    const propia = { valor: leer(), leida: ahora(), de };
     memoria.set(llave, propia);
     propia.valor.catch(() => { if (memoria.get(llave) === propia) memoria.delete(llave); });
     return propia.valor;
@@ -68,37 +77,87 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
    * Lo comprado en los últimos días según SIESA. null = no se pudo leer, o tarda: se sigue con la base, que va
    * atrasada. La lectura no se corta: la próxima vez que se abra la lista ya está.
    */
-  const comprasVivas = () => conTope(recordar("vivas", () => siesa.leerComprasVivas().catch((error) => {
-    log("[liquidador] compras en vivo:", error.message);
-    return null;
-  })), null);
+  const comprasVivas = async (avisar) => {
+    if (avisar) {
+      oyentes.add(avisar);
+      if (avanceVivas) avisar(...avanceVivas);
+    }
+    try {
+      return await conTope(recordar("vivas", () => leerVivas().catch((error) => {
+        log("[liquidador] compras en vivo:", error.message);
+        return null;
+      })), null);
+    } finally {
+      oyentes.delete(avisar);
+    }
+  };
+  /** Quiénes están mirando el avance de la lectura en curso, y por dónde va: `[leídas, total]`. */
+  const oyentes = new Set();
+  let avanceVivas = null;
+  /** SIESA tarda unos 8 segundos: la lee una copia del servidor y las demás usan esa por VIGENCIA_MS. */
+  async function leerVivas() {
+    try {
+      return new Map(await leerCompartida("compras_vivas", hoy(), async () => [...await siesa.leerComprasVivas((...avance) => {
+        avanceVivas = avance;
+        for (const avisar of oyentes) avisar(...avance);
+      })], VIGENCIA_MS / 60_000));
+    } finally {
+      avanceVivas = null;
+    }
+  }
   /** Los creados en los últimos días, con su fecha. null = SIESA no lo dijo: se usa «nunca vendido ni comprado». */
   const creados = () => conTope(recordar("creados", () => siesa.leerCreados(sumarDias(hoy(), -DIAS_NUEVO), hoy()).catch((error) => {
     log("[liquidador] productos creados:", error.message);
     return null;
   })), null);
-  const cargaCompras = () => recordar("carga", () => bd.consultarCargaCompras(pool));
-  /** Una lectura pesada de la réplica: de la memoria, de la tabla que comparten las copias del servidor, o de cero. */
-  const compartida = (clave, leer) => recordar(clave, async () => {
-    // También las tiendas: lo guardado con otra lista de tiendas no las trae a todas (Villahermosa en Carnes salió vacía, 2026-12-18).
-    const marca = `${hoy()} ${(await cargaCompras())?.toISOString?.() ?? ""} ${BODEGAS.join(",")}`;
+  /** Lo que otra copia del servidor guardó con esa `marca` o, si no hay, lo lee y lo guarda para las demás. */
+  async function leerCompartida(clave, marca, leer, minutos) {
     const avisar = (error) => { if (!sinTabla(error)) log("[liquidador] lectura compartida:", error.message); return null; };
-    const guardada = await bd.consultarLectura(pool, clave, marca).catch(avisar);
+    const guardada = await bd.consultarLectura(pool, clave, marca, minutos).catch(avisar);
     if (guardada) return guardada;
     const datos = await leer();
-    await bd.guardarLectura(pool, clave, marca, datos).catch(avisar);
+    // Sin esperar a que se guarde: con la conexión ocupada, eso tarda más que la lectura.
+    bd.guardarLectura(pool, clave, marca, datos).catch(avisar);
     return datos;
+  }
+  /**
+   * Las consultas pesadas, de a una. Hay una sola conexión: pedidas todas juntas, la última esperaba turno
+   * más de 55 s, se vencía y la lista fallaba (2026-12-22).
+   */
+  let turno = Promise.resolve();
+  const enFila = (leer) => {
+    const lectura = turno.then(leer);
+    turno = lectura.catch(() => {});
+    return lectura;
+  };
+  /** Los que cambiaron en SIESA hace poco: de acá sale el nombre nuevo antes de que llegue a la réplica. */
+  const modificados = () => conTope(recordar("modificados", () => siesa.leerModificados(sumarDias(hoy(), -DIAS_MODIFICADO), hoy()).catch((error) => {
+    log("[liquidador] productos modificados:", error.message);
+    return new Map();
+  })), new Map());
+  const cargas = () => recordar("carga", () => bd.consultarCargas(pool));
+  const cargaCompras = async () => (await cargas()).compras ?? null;
+  /** Identifica una carga de la réplica. Lo leído mientras todavía se estaba cargando no se reusa después: puede estar a medias. */
+  const marcaDe = (carga) => (carga ? `${carga.toISOString()} ${ahora() - carga > CARGA_ASENTADA_MS ? "completa" : "en curso"}` : hoy());
+  /** Una lectura pesada de la réplica: de la memoria, de la tabla que comparten las copias del servidor, o de cero. */
+  const compartida = (clave, leer, marcaPropia) => recordar(clave, async () => {
+    // También las tiendas: lo guardado con otra lista de tiendas no las trae a todas (Villahermosa en Carnes salió vacía, 2026-12-18).
+    const marca = `${await marcaPropia()} ${BODEGAS.join(",")}`;
+    return leerCompartida(clave, marca, () => enFila(leer), VIGENCIA_CARGA_MIN);
   }, VIGENCIA_LARGA_MS);
+  // Las compras se cargan una vez al día: se releen cuando llega otra carga, no por reloj (son dos consultas de 15 s, 2026-12-22).
+  const marcaCompras = async () => marcaDe((await cargas()).compras);
+  const marcaVentas = async () => `${inicioVentas()} ${(await cargas()).ventas_pdv_dia?.toISOString() ?? hoy()}`;
   const comprasGuardadas = () => recordar("compras", async () => {
     const porItem = new Map();
-    for (const { item, ...c } of await compartida("ultimas_compras_por_negocio", () => bd.consultarUltimasCompras(pool, BODEGAS_SOLO_CARNES))) {
+    for (const { item, ...c } of await compartida("ultimas_compras_por_negocio", () => bd.consultarUltimasCompras(pool, BODEGAS_SOLO_CARNES), marcaCompras)) {
       porItem.set(item, [...(porItem.get(item) ?? []), resumirCompra(c)]);
     }
     return porItem;
   }, VIGENCIA_LARGA_MS);
   /** `Map(item → compras recientes)`, con su bodega y su proveedor. */
   const comprasPorTienda = () => recordar("compras_tienda", async () => {
-    const { proveedores, filas } = await compartida("compras_por_tienda", () => bd.consultarComprasPorTienda(pool, sumarDias(hoy(), -DIAS_COMPRA_ACTIVA)));
+    const { proveedores, filas } = await compartida("compras_por_tienda", () => bd.consultarComprasPorTienda(pool, sumarDias(hoy(), -DIAS_COMPRA_ACTIVA)), marcaCompras);
     return agrupar(filas.map(([item, bodega, proveedor, fecha, documento, costo, ico]) => ({ item, bodega, proveedor: proveedores[proveedor], fecha, documento, costo, ico })), (c) => c.item);
   }, VIGENCIA_LARGA_MS);
   /**
@@ -113,10 +172,10 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   /** Las tiendas pedidas, o null si no se eligió ninguna: ahí el costo es el de la última compra de todas. */
   const tiendasDe = (tienda) => (texto(tienda) ? leerTiendas(tienda) : null);
   const ventasCaja = () => recordar("precios", async () => agrupar(
-    await compartida("precios_caja", () => bd.consultarPreciosCaja(pool, BODEGAS, sumarDias(hoy(), -DIAS_PRECIO_CAJA))), (v) => v.item), VIGENCIA_LARGA_MS);
+    await compartida("precios_caja", () => bd.consultarPreciosCaja(pool, BODEGAS, sumarDias(hoy(), -DIAS_PRECIO_CAJA)), marcaVentas), (v) => v.item), VIGENCIA_LARGA_MS);
   /** `Map(item → bodegas que lo vendieron)` en este mes y el anterior. */
   const vendidos = () => recordar("vendidos", async () => new Map(
-    (await compartida("vendidos_por_tienda", () => bd.consultarVendidos(pool, BODEGAS, inicioVentas()))).map((v) => [v.item, v.bodegas])), VIGENCIA_LARGA_MS);
+    (await compartida("vendidos_por_tienda", () => bd.consultarVendidos(pool, BODEGAS, inicioVentas()), marcaVentas)).map((v) => [v.item, v.bodegas])), VIGENCIA_LARGA_MS);
 
   /** Lo leído de SIESA por producto, que vale VIGENCIA_MS: precios activados en los últimos días, y los de sus empaques. */
   const [cambios, empaques] = [new Map(), new Map()];
@@ -190,30 +249,102 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return { enVivo: vivas !== null, hasta };
   }
 
+  /** Leer el maestro tarda de 1 a 11 segundos según lo que Postgres tenga en memoria: se relee solo si la réplica lo actualizó. */
+  const maestroCompleto = () => recordar("maestro", async () => {
+    const { maestros } = await cargas();
+    // El «v2» se cambia si cambian los campos de la consulta: lo guardado por la versión anterior no los trae.
+    return leerCompartida("maestro", `v2 ${marcaDe(maestros)}`, () => enFila(() => bd.consultarMaestro(pool)), maestros ? VIGENCIA_CARGA_MIN : VIGENCIA_MS / 60_000);
+  });
+
   /** El maestro sin búsqueda se filtra en memoria: releer 13.800 filas por cada orden o filtro tardaba varios segundos. */
   async function productosDe(pedido) {
-    if (texto(pedido.q)) return bd.consultarCatalogo(pool, pedido);
-    const maestro = await recordar("maestro", () => bd.consultarCatalogo(pool, {}));
-    if (!pedido.items) return maestro.filter((p) => cumpleFiltros(p, pedido));
+    if (texto(pedido.q)) return buscar(pedido);
+    const { productos: maestro } = await maestroCompleto();
+    if (!pedido.items) return [...maestro, ...await provisionales()].filter((p) => cumpleFiltros(p, pedido));
     const pedidos = maestro.filter((p) => pedido.items.includes(p.item));
     // Los descodificados no están en esa lista, pero se los puede haber buscado por nombre.
     const faltan = pedido.items.filter((item) => !pedidos.some((p) => p.item === item));
-    return faltan.length ? [...pedidos, ...await bd.consultarCatalogo(pool, { items: faltan })] : pedidos;
+    if (!faltan.length) return pedidos;
+    const enBase = await bd.consultarCatalogo(pool, { items: faltan });
+    const sinBase = faltan.filter((item) => !enBase.some((p) => p.item === item));
+    return [...pedidos, ...enBase, ...(await Promise.all(sinBase.map(traerDeSiesa))).filter(Boolean)];
   }
 
-  /** Productos del maestro con su costo, sus ventas y la regla de su grupo. */
-  async function armar(pedido) {
-    const [filas, recientesCreados, compras, porTienda, vivas, ventas, politicas, liquidados] = await Promise.all([
-      productosDe(pedido), creados(), comprasGuardadas(), comprasPorTienda(), comprasVivas(), ventasCaja(), bd.consultarPoliticas(pool), bd.consultarLiquidados(pool)]);
+  /**
+   * Los creados en SIESA que la réplica todavía no trae. Los que sí trae pero no se liquidan (inactivos, «N/A») no cuentan.
+   * Si SIESA no responde, la lista sale sin ellos.
+   */
+  const provisionales = () => conTope(recordar("provisionales", async () => {
+    try {
+      const [deSiesa, { productos, fuera, tipos }] = await Promise.all([creados(), maestroCompleto()]);
+      const estan = new Set([...productos.map((p) => p.item), ...fuera]);
+      const faltan = [...(deSiesa ?? new Map()).values()].filter((p) => !estan.has(p.item));
+      if (!faltan.length) return [];
+      const activos = await siesa.leerActivos(faltan.map((p) => p.item));
+      return faltan.filter((p) => activos.has(p.item)).map((p) => productoProvisional(p, tipos)).filter(Boolean);
+    } catch (error) {
+      log("[liquidador] productos recién creados:", error.message);
+      return [];
+    }
+  }), []);
+
+  /** Un producto preguntado a SIESA en el momento, o null si no existe, está inactivo o la réplica ya lo tiene. */
+  const traerDeSiesa = async (item) => {
+    const { productos, fuera, tipos } = await maestroCompleto();
+    if (fuera.includes(item) || productos.some((p) => p.item === item)) return null;
+    const leido = await conTope(recordar("codigo", () => leerCodigo(item), VIGENCIA_CODIGO_MS, item), null);
+    return leido?.activo ? productoProvisional(leido, tipos) : null;
+  };
+  const leerCodigo = async (item) => {
+    try {
+      return (await siesa.leerItems([item])).get(item) ?? null;
+    } catch (error) {
+      log("[liquidador] código en SIESA:", item, error.message);
+      return null;
+    }
+  };
+
+  /** Lo que coincide en la base, más lo que SIESA ya tiene y la base no: un producto recién creado o con el nombre recién cambiado. */
+  async function buscar(pedido) {
+    const [enBase, { productos }, recientes, cambiados] = await Promise.all([bd.consultarCatalogo(pool, pedido), maestroCompleto(), provisionales(), modificados()]);
+    const estan = new Set(enBase.map((p) => p.item));
+    const sirve = (p) => !estan.has(p.item) && cumpleFiltros(p, pedido);
+    const extra = [...recientes.filter((p) => sirve(p) && cumpleBusqueda(p, pedido.q)),
+      ...productos.filter((p) => cambiados.has(p.item) && sirve(p) && cumpleBusqueda(cambiados.get(p.item), pedido.q))];
+    const codigo = /^\d{4,7}$/.test(texto(pedido.q)) ? String(Number(pedido.q)) : null;
+    if (codigo && !estan.has(codigo) && !extra.some((p) => p.item === codigo)) {
+      const creado = await traerDeSiesa(codigo);
+      if (creado && sirve(creado)) extra.push(creado);
+    }
+    return [...enBase, ...extra];
+  }
+
+  /**
+   * Productos del maestro con su costo, sus ventas y la regla de su grupo. `avisar({ paso, hechos, total, listo })`
+   * cuenta por dónde va la lectura: la primera del rato tarda, y sin eso la gente recarga la página.
+   */
+  async function armar(pedido, avisar = () => {}) {
+    const paso = async (nombre, lectura, contar) => {
+      const leido = await lectura;
+      avisar({ paso: nombre, listo: true, ...(contar && { hechos: contar(leido) }) });
+      return leido;
+    };
+    // Va primero: si hay que leer SIESA, que corra mientras se consulta la base (que atiende de a una consulta).
+    const enSiesa = paso("siesa", comprasVivas((hechos, total) => avisar({ paso: "siesa", hechos, total })));
+    const caja = Promise.all([ventasCaja(), texto(pedido.q) || pedido.items ? null : vendidos()]);
+    const [cambiados, filas, recientesCreados, compras, porTienda, vivas, [ventas], politicas, liquidados] = await Promise.all([modificados(),
+      paso("productos", productosDe(pedido), (leidos) => leidos.length), creados(), paso("costos", comprasGuardadas()), paso("compras", comprasPorTienda()),
+      enSiesa, paso("caja", caja), bd.consultarPoliticas(pool), bd.consultarLiquidados(pool)]);
     const dias = agrupar(liquidados, (l) => l.item);
     const sedes = tiendasDe(pedido.tienda);
     return filas.map(({ tipo, costoPromedio, ultimoCosto, ...p }) => {
       const recientes = juntarCompras(porTienda.get(p.item), vivas?.get(p.item));
       const general = costoSinCompra(costoVigente({ costoPromedio, ultimoCosto }, compras.get(p.item) ?? [], ultimaCompraViva(vivas?.get(p.item), p.negocio)));
       return {
-        ...p, nuevo: recientesCreados ? recientesCreados.has(p.item) : p.nuevo, creado: recientesCreados?.get(p.item) ?? null,
+        ...p, descripcion: cambiados.get(p.item)?.descripcion || p.descripcion,
+        nuevo: p.provisional || (recientesCreados ? recientesCreados.has(p.item) : p.nuevo), creado: recientesCreados?.get(p.item)?.creado ?? p.creado ?? null, exigeIco: p.exigeIco ?? exigeIco(recientesCreados?.get(p.item)),
         iva: ivaDelTipo(tipo), recientes, costoGeneral: general.ultimoCosto, ...costoSegun(general, recientes, p.negocio, sedes),
-        ventas: ventas.get(p.item) ?? [], politica: politicaDe(politicas, p.grupo),
+        ventas: ventas.get(p.item) ?? [], politica: politicaDe(politicas, p.grupo, p.negocio),
         publicados: Object.fromEntries((dias.get(p.item) ?? []).map((l) => [l.um, l.dia])),
       };
     });
@@ -231,11 +362,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   }
 
   /** Las filas que cumplen lo pedido. Con `alDia` se miran antes los precios en SIESA: de ellos dependen el margen y el orden. */
-  async function elegir(pedido, { alDia = false } = {}) {
+  async function elegir(pedido, { alDia = false, avisar } = {}) {
     const sedes = leerTiendas(pedido.tienda);
     const buscando = Boolean(texto(pedido.q));
     const porMargen = texto(pedido.cambio) === "margen";
-    let productos = await armar(pedido);
+    let productos = await armar(pedido, avisar);
     // Quien busca un producto por nombre lo encuentra aunque no se esté vendiendo.
     if (!buscando) productos = await enMovimiento(productos, sedes, !texto(pedido.tienda));
     if (!porMargen) productos = productos.filter((p) => cumpleCambio(p, pedido.cambio));
@@ -251,7 +382,8 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
   }
 
   async function exigirItem(item, sedes = null) {
-    const producto = await bd.consultarItem(pool, item);
+    const [enBase, cambiados] = await Promise.all([bd.consultarItem(pool, item), modificados()]);
+    const producto = enBase ? { ...enBase, descripcion: cambiados.get(enBase.item)?.descripcion || enBase.descripcion } : await traerDeSiesa(item);
     if (!producto) throw new ErrorSolicitud("El producto no existe en el maestro de SIESA.", 404);
     const [filas, porTienda, vivas] = await Promise.all([bd.consultarCompras(pool, producto.item, bodegasFueraDel(producto.negocio)), comprasPorTienda(), comprasVivas()]);
     const compras = filas.map(resumirCompra);
@@ -273,7 +405,9 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
    */
   async function leerIco(producto, compras) {
     const conIco = compras.find((c) => c.ico > 0);
-    const ico = { compra: conIco ? { porUnidad: conIco.ico, fecha: conIco.fecha } : null, caja: {}, cajaLeida: true };
+    // Uno nuevo sin compras no dice cuánto paga, pero SIESA sí dice que paga: hay que escribirlo, o se pierde con el precio.
+    const exigido = !conIco && (producto.exigeIco ?? exigeIco((await creados())?.get(producto.item)));
+    const ico = { compra: conIco ? { porUnidad: conIco.ico, fecha: conIco.fecha } : null, caja: {}, cajaLeida: true, exigido };
     if (!pagaIco(producto, conIco)) return ico;
     try {
       for (const f of await bd.consultarIcoCaja(pool, producto.item)) ico.caja[`${f.lista}/${f.um}`] = f.ico;
@@ -289,12 +423,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return contarOpciones([...new Map(filas.map((p) => [p.item, p])).values()], pedido);
   }
 
-  const listar = async (pedido) => ordenar(await elegir(pedido, { alDia: true }), pedido.orden, pedido.q);
+  const listar = async (pedido, avisar) => ordenar(await elegir(pedido, { alDia: true, avisar }), pedido.orden, pedido.q);
 
-  async function catalogo(pedido) {
-    const filas = await listar(pedido);
+  async function catalogo(pedido, avisar) {
     const elegidas = tiendasDe(pedido.tienda);
-    const [costos, opciones] = await Promise.all([costosAlDia(), filtros(pedido)]);
+    const [filas, costos, opciones] = await Promise.all([listar(pedido, avisar), costosAlDia(), filtros(pedido)]);
     const pagina = Math.min(Math.max(Math.trunc(Number(pedido.pagina)) || 1, 1), 1000);
     let enPagina = filas.slice((pagina - 1) * POR_PAGINA, pagina * POR_PAGINA);
     if (enPagina.some((p) => !p.alDia)) {
@@ -336,11 +469,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
         }));
         return {
           producto: {
-            item: p.item, descripcion: p.descripcion, grupo: p.grupo, negocio: p.negocio, unidad: p.unidad, activo: true, descodificado: p.descodificado, nuevo: p.nuevo, iva: p.iva,
+            item: p.item, descripcion: p.descripcion, grupo: p.grupo, negocio: p.negocio, unidad: p.unidad, activo: true, descodificado: p.descodificado, nuevo: p.nuevo, provisional: p.provisional, iva: p.iva,
             ultimoCosto: p.ultimoCosto, ultimaCompra: p.ultimaCompra, costoAnterior: p.costoAnterior, compraAnterior: p.compraAnterior, costoAjeno: p.costoAjeno,
           },
           costos: costosDistintos(comprasDe(p.recientes, p.negocio, elegidas)), costoTiendas: costoPorTienda(p.recientes, p.negocio), costoGeneral: p.costoGeneral,
-          ico: { compra: conIco ? { porUnidad: conIco.ico, fecha: conIco.fecha } : null, caja, cajaLeida: true },
+          ico: { compra: conIco ? { porUnidad: conIco.ico, fecha: conIco.fecha } : null, caja, cajaLeida: true, exigido: !conIco && p.exigeIco },
           politica: p.politica,
           precios: {
             unidades: unidades.get(p.item),
@@ -404,7 +537,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       compras: compras.slice(0, 6), costos, costoTiendas, costoGeneral,
       ico: await leerIco(producto, compras),
       // `merma` en 0: Compras no la usa. Va porque la versión anterior de la pantalla todavía la lee.
-      politica: politica ? { ...politica, merma: 0, guardada: true } : { ...politicaInicial(producto.grupo), merma: 0, guardada: false },
+      politica: politica ? { ...politica, merma: 0, guardada: true } : { ...politicaInicial(producto.grupo, producto.negocio), merma: 0, guardada: false },
       hoy: hoy(),
       // Sin las tablas propias se puede simular, pero no publicar.
       historialListo: listo,
@@ -497,7 +630,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const costo = producto.ultimoCosto;
 
     const ico = await leerIco(producto, compras);
-    const tieneIco = ico.compra || Object.values(ico.caja).some((v) => v > 0);
+    const tieneIco = ico.exigido || ico.compra || Object.values(ico.caja).some((v) => v > 0);
     const suyas = sedesDel(producto.negocio);
     const ajenas = [...new Set(solicitud.lineas.filter((l) => !suyas.some((s) => s.lista === l.lista)).map((l) => SEDES.find((s) => s.lista === l.lista).nombre))];
     if (ajenas.length) throw new ErrorSolicitud(`${ajenas.join(", ")} no liquida productos de ${producto.negocio ?? "este negocio"}.`);
@@ -575,5 +708,11 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     return { fechas, fecha, tiendas };
   }
 
-  return { filtros, catalogo, lote, exactos, validarCompras, ficha, precios, publicar, verificar, etiquetas };
+  /** Deja leído y guardado para todos lo que tarda, antes de que alguien entre. Solo lee: no publica ni cambia precios. */
+  async function preparar() {
+    const { productos } = await catalogo({});
+    return { productos };
+  }
+
+  return { preparar, filtros, catalogo, lote, exactos, validarCompras, ficha, precios, publicar, verificar, etiquetas };
 }

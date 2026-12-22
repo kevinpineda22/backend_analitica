@@ -1,5 +1,6 @@
 /* Rutas del liquidador de precios, montadas en /api/liquidador-precios. */
 
+import { timingSafeEqual } from "node:crypto";
 import express from "express";
 import { respuestaError } from "../http.js";
 import { ErrorCalculo } from "./calculo.js";
@@ -12,6 +13,29 @@ import { crearSiesa, ErrorSiesa } from "./siesa.js";
 export const RUTA_LIQUIDADOR = "/liquidador-precios";
 
 const NO_INSTALADO = "Falta instalar el historial del liquidador.";
+
+/**
+ * La tarea programada de Vercel (`crons` en vercel.json), que manda `Authorization: Bearer CRON_SECRET`. Va aparte del
+ * liquidador porque no hay una persona con sesión. Sin la clave configurada no atiende a nadie.
+ */
+export function tareaLiquidador(pool, { siesa = crearSiesa(), clave = process.env.CRON_SECRET } = {}) {
+  const servicio = crearServicio({ pool, siesa });
+  const esperado = Buffer.from(`Bearer ${clave}`);
+  return async (request, response) => {
+    response.set("Cache-Control", "no-store");
+    if (!texto(clave)) return response.status(503).json({ ok: false, error: "Falta configurar CRON_SECRET." });
+    const recibido = Buffer.from(request.get("authorization") ?? "");
+    if (recibido.length !== esperado.length || !timingSafeEqual(recibido, esperado)) return response.status(401).json({ ok: false, error: "No autorizado." });
+    const inicio = Date.now();
+    try {
+      const data = { ...await servicio.preparar(), segundos: Math.round((Date.now() - inicio) / 1000) };
+      console.log("[liquidador] datos preparados:", JSON.stringify(data));
+      return response.json({ ok: true, data });
+    } catch (error) {
+      return respuestaError(response, error, "No fue posible preparar los datos del liquidador.");
+    }
+  };
+}
 
 export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
   const router = express.Router();
@@ -35,6 +59,20 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
     }
   };
 
+  /**
+   * Con `?avance=1` responde por líneas: primero `{"paso":…}` a medida que lee y, al final, lo mismo que sin avance.
+   * El estado HTTP ya salió: si algo falla, lo dice la última línea.
+   */
+  const conAvance = (mensaje, accion) => async (request, response) => {
+    if (request.query.avance !== "1") return responder(mensaje, (r) => accion(r))(request, response);
+    const linea = (cuerpo) => { if (!response.writableEnded && !response.destroyed) response.write(`${JSON.stringify(cuerpo)}\n`); };
+    response.set({ "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no" });
+    linea({ paso: "inicio" });
+    const ultima = { status: () => ultima, json: linea };
+    await responder(mensaje, (r) => accion(r, linea))(request, ultima);
+    response.end();
+  };
+
   const itemDe = (request) => {
     const item = leerItem(request.params.item);
     if (!item) throw new ErrorSolicitud("El código del producto no es válido.");
@@ -43,7 +81,7 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
 
   router.get("/tiendas", (_request, response) => response.json({ ok: true, data: SEDES.map(({ lista, nombre, negocio }) => ({ lista, nombre, negocio: negocio ?? null })) }));
   router.get("/filtros", responder("No fue posible consultar los filtros.", (r) => servicio.filtros(r.query)));
-  router.get("/items", responder("No fue posible consultar el catálogo.", (r) => servicio.catalogo(r.query)));
+  router.get("/items", conAvance("No fue posible consultar el catálogo.", (r, avisar) => servicio.catalogo(r.query, avisar)));
   router.get("/compras", responder("No fue posible consultar las compras.", (r) => servicio.validarCompras(r.query)));
   router.get("/lote", responder("No fue posible preparar la liquidación.", (r) => servicio.lote(leerItems(r.query.items, LOTE_POR_PEDIDO), r.query.tienda)));
   router.get("/precios", responder("No fue posible consultar los precios.", (r) => servicio.exactos(leerItems(r.query.items, EXACTOS_POR_PEDIDO))));

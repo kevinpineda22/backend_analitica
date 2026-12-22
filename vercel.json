@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "crons": [
+    {
+      "path": "/api/tareas/liquidador-precios",
+      "schedule": "0 10 * * *"
+    },
+    {
+      "path": "/api/tareas/liquidador-precios",
+      "schedule": "30 13 * * *"
+    }
+  ]
+}

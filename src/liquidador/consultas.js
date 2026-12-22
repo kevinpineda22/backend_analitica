@@ -1,5 +1,6 @@
 /* Consultas del liquidador a Postgres: maestro, compras, caja e historial propio. */
 
+import { gunzipSync, gzipSync } from "node:zlib";
 import { DIMENSIONES, texto } from "./reglas.js";
 
 const ESQUEMA = "merkahorro_siesa";
@@ -21,6 +22,7 @@ const MAESTRO = `
       CASE WHEN desctipoinventario ILIKE '%FRUVER%' THEN 'Fruver' WHEN desctipoinventario ILIKE '%CARNES%' THEN 'Carnes' ELSE 'Abarrotes' END AS negocio,
       NULLIF(BTRIM(idunimedidainv), '') AS unidad,
       BTRIM(desctipoinventario) AS tipo,
+      BTRIM(idtipoinventario) AS "codigoTipo",
       BTRIM(indestado) = '1' AS activo,
       -- SIESA marca la baja en dos criterios distintos, y no siempre en los dos.
       (COALESCE("EST-ESTADO", '') ILIKE 'DES%' OR COALESCE("024-ESTADO DEL ITEM", '') ILIKE 'INA%') AS descodificado,
@@ -61,6 +63,23 @@ export async function consultarCatalogo(pool, filtros) {
     SELECT item, descripcion, grupo, subgrupo, proveedor, marca, negocio, unidad, tipo, descodificado, nuevo, "costoPromedio", "ultimoCosto"
     FROM maestro WHERE ${donde.join(" AND ")}`, valores);
   return rows;
+}
+
+/**
+ * El maestro entero, para la lista: `productos`, los que se liquidan; `fuera`, los códigos que están pero no se liquidan
+ * (inactivos, descodificados, de almacén); y `tipos`, qué tipo de inventario es cada código de SIESA. Cada código es de un solo tipo
+ * y un solo IVA: se comparó con SIESA en 7.666 productos (2026-12-22).
+ */
+export async function consultarMaestro(pool) {
+  const { rows } = await pool.query(`WITH ${MAESTRO}
+    SELECT item, descripcion, grupo, subgrupo, proveedor, marca, negocio, unidad, tipo, "codigoTipo", descodificado, nuevo, "costoPromedio", "ultimoCosto",
+      COALESCE(${VENDIBLE} AND NOT descodificado, false) AS "enLista"
+    FROM maestro`);
+  return {
+    productos: rows.filter((r) => r.enLista !== false).map(({ enLista: _enLista, codigoTipo: _codigo, ...p }) => p),
+    fuera: rows.filter((r) => r.enLista === false).map((r) => r.item),
+    tipos: Object.fromEntries(rows.filter((r) => r.codigoTipo).map((r) => [r.codigoTipo, r.tipo])),
+  };
 }
 
 /** Último día en que se publicó un precio de cada presentación. */
@@ -163,10 +182,10 @@ export async function consultarComprasPorTienda(pool, desde) {
   return { proveedores: [...posiciones.keys()], filas };
 }
 
-/** Hasta cuándo están cargadas las compras en la base. La hora se guarda en la de Colombia, sin zona: leída tal cual, en Vercel (UTC) daba 5 horas menos. */
-export async function consultarCargaCompras(pool) {
-  const { rows } = await pool.query(`SELECT ultima_sync AT TIME ZONE 'America/Bogota' AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo = 'compras'`);
-  return rows[0]?.hasta ?? null;
+/** Cuándo se cargó cada parte de la réplica: `{ compras, maestros, ventas_pdv_dia }`. La hora se guarda en la de Colombia, sin zona: leída tal cual, en Vercel (UTC) daba 5 horas menos. */
+export async function consultarCargas(pool) {
+  const { rows } = await pool.query(`SELECT flujo, ultima_sync AT TIME ZONE 'America/Bogota' AS hasta FROM ${ESQUEMA}.sync_state WHERE flujo IN ('compras', 'maestros', 'ventas_pdv_dia')`);
+  return Object.fromEntries(rows.map((r) => [r.flujo, r.hasta]));
 }
 
 /** Últimas compras de un producto, la más reciente primero. */
@@ -262,16 +281,17 @@ export async function consultarCambiosDelDia(pool, fecha) {
 }
 
 /** Una lectura ya resumida por otra copia del servidor, si es de la misma carga y de hace menos de 3 horas. */
-export async function consultarLectura(pool, clave, marca) {
+export async function consultarLectura(pool, clave, marca, minutos = 180) {
   const { rows } = await pool.query(`
-    SELECT datos FROM liquidador.lecturas WHERE clave = $1 AND marca = $2 AND leida > now() - interval '3 hours'`, [clave, marca]);
-  return rows[0]?.datos ?? null;
+    SELECT datos FROM liquidador.lecturas WHERE clave = $1 AND marca = $2 AND leida > now() - make_interval(mins => $3)`, [`gz/${clave}`, marca, minutos]);
+  return rows[0] ? JSON.parse(gunzipSync(Buffer.from(rows[0].datos.gz, "base64"))) : null;
 }
 
+/** Va comprimida: son hasta 5 MB que así viajan en medio. La clave `gz/…` es para no pisarse con la versión anterior, que guardaba sin comprimir. */
 export async function guardarLectura(pool, clave, marca, datos) {
   await pool.query(`
     INSERT INTO liquidador.lecturas (clave, marca, datos) VALUES ($1, $2, $3::jsonb)
-    ON CONFLICT (clave) DO UPDATE SET marca = EXCLUDED.marca, datos = EXCLUDED.datos, leida = now()`, [clave, marca, JSON.stringify(datos)]);
+    ON CONFLICT (clave) DO UPDATE SET marca = EXCLUDED.marca, datos = EXCLUDED.datos, leida = now()`, [`gz/${clave}`, marca, JSON.stringify({ gz: gzipSync(JSON.stringify(datos), { level: 4 }).toString("base64") })]);
 }
 
 /** Guarda la publicación ANTES de llamar a SIESA. Lanza 23505 si el id se repite o hay otra en curso. */

@@ -122,14 +122,14 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       throw Object.assign(new ErrorSiesa("SIESA no respondió a tiempo."), { cause: error, reintentable: true });
     }
     const cuerpo = await respuesta.json().catch(() => null);
-    if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return { filas: [], paginas: 0 };
+    if (respuesta.status === 400 && /no se encontraron registros/i.test(enTexto(cuerpo?.detalle))) return { filas: [], paginas: 0, registros: 0 };
     const filas = cuerpo?.detalle?.Table ?? cuerpo?.detalle?.Datos;
     if (!respuesta.ok || cuerpo?.codigo !== 0 || !Array.isArray(filas)) {
       throw Object.assign(new ErrorSiesa(`SIESA respondió ${respuesta.status} al consultar ${descripcion}.`), { reintentable: respuesta.status >= 500, ocupado: respuesta.status === 429 });
     }
     // Un filtro mal escrito no da error: devuelve una fila con `alerta`.
     if (filas.some((f) => f?.alerta)) throw new ErrorSiesa(`SIESA no aceptó el filtro de ${descripcion}.`);
-    return { filas, paginas: Number(cuerpo.detalle["total_páginas"]) || 1 };
+    return { filas, paginas: Number(cuerpo.detalle["total_páginas"]) || 1, registros: Number(cuerpo.detalle.total_registros) || filas.length };
   }
 
   async function conReintento(tarea) {
@@ -175,12 +175,18 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
    * Las compras de cada producto en los días más recientes, en vivo: la última de cada bodega, proveedor, día y costo. Es la consulta de María José, de
    * Compras (docs/CONSULTA_COSTOS_CONNEKTA.md): la base se carga una vez al día y lo de hoy llega mañana.
    */
-  async function leerComprasVivas() {
+  async function leerComprasVivas(avisar = () => {}) {
     const base = env.SIESA_CONNEKTA_URL || "https://servicios.siesacloud.com/api/connekta/v3/ejecutarconsulta";
-    const leerPagina = (n) => conReintento(() => pedirPagina(base, "merkahorro_compras_marginador", `numPag=${n}|tamPag=${FILAS_COMPRAS}`));
+    let leidas = 0;
+    const leerPagina = async (n) => {
+      const pagina = await conReintento(() => pedirPagina(base, "merkahorro_compras_marginador", `numPag=${n}|tamPag=${FILAS_COMPRAS}`));
+      leidas += pagina.filas.length;
+      avisar(leidas, Math.max(leidas, pagina.registros));
+      return pagina;
+    };
     const primera = await leerPagina(1);
     if (primera.paginas > PAGINAS_COMPRAS) throw new ErrorSiesa(`La consulta de compras trae ${primera.paginas} páginas: hay que acortarle los días en Connekta.`);
-    const resto = await enTandas(Array.from({ length: Math.max(0, primera.paginas - 1) }, (_, i) => i + 2), 3, leerPagina);
+    const resto = await enTandas(Array.from({ length: Math.max(0, primera.paginas - 1) }, (_, i) => i + 2), 4, leerPagina);
     const porItem = new Map();
     for (const f of [primera, ...resto].flatMap((p) => p.filas)) {
       // `Valor_subtotal_local` y los impuestos vienen por PAQUETE si se compró en P6; el costo promedio, siempre por unidad.
@@ -320,14 +326,35 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
       .sort((a, b) => a.factor - b.factor || a.um.localeCompare(b.um))]));
   }
 
-  /** Los productos creados en SIESA desde ese día: `Map(item → "2026-12-21T17:08")`. La réplica no guarda la fecha de creación. */
-  async function leerCreados(desde, hoy) {
+  /** Productos de SIESA como vienen de `API_v2_Items`. No trae grupo, marca ni proveedor: eso llega con la réplica. */
+  const comoProductos = (filas) => new Map(filas.filter((f) => Number(f.f120_id_cia ?? 1) === 1).map((f) => [String(f.f120_id), {
+    item: String(f.f120_id), descripcion: texto(f.f120_descripcion), unidad: texto(f.f120_id_unidad_inventario) || null,
+    codigoTipo: texto(f.f120_id_tipo_inv_serv), impuesto: texto(f.f120_id_grupo_impositivo), creado: texto(f.f120_fecha_creacion).slice(0, 16),
+  }]));
+  /** Los productos creados en SIESA desde ese día. La réplica no guarda la fecha de creación. */
+  const leerCreados = (desde, hoy) => leerItemsPorFecha("f120_fecha_creacion", desde, hoy);
+  /** Los que se modificaron desde ese día: por ahí llega un cambio de nombre. */
+  const leerModificados = (desde, hoy) => leerItemsPorFecha("f120_fecha_actualizacion", desde, hoy);
+
+  /** Productos por código, con `activo`. Los que SIESA no tiene no vienen. */
+  async function leerItems(items) {
+    const [productos, activos] = await Promise.all([
+      leerJuntos(items, UNIDADES_POR_CONSULTA, (grupo) => leer("API_v2_Items", `f120_id in (${grupo.join(",")})`), () => []), leerActivos(items)]);
+    return new Map([...comoProductos([...productos.values()].flat())].map(([item, p]) => [item, { ...p, activo: activos.has(item) }]));
+  }
+  /** Cuáles de esos productos están activos. */
+  async function leerActivos(items) {
+    const filas = await leerJuntos(items, UNIDADES_POR_CONSULTA, (grupo) => leer("API_v2_ItemsExtensiones", `f120_id in (${grupo.join(",")})`), () => []);
+    return new Set([...filas.values()].flat().filter((f) => Number(f.f120_id_cia ?? 1) === 1 && Number(f.f121_ind_estado) === 1).map((f) => String(f.f120_id)));
+  }
+
+  async function leerItemsPorFecha(campo, desde, hoy) {
     // La página trae pocas filas y paginar puede repetir: se lee por tramos de días, y el que se llena se parte.
     const tramo = async (inicio, fin) => {
-      const filas = await leer("API_v2_Items", `f120_fecha_creacion>=''${fechaDe(inicio)}'' and f120_fecha_creacion<''${fechaDe(fin)}''`);
+      const filas = await leer("API_v2_Items", `${campo}>=''${fechaDe(inicio)}'' and ${campo}<''${fechaDe(fin)}''`);
       if (filas.length < FILAS_PAGINA) return filas;
       const dias = Math.round((fin - inicio) / DIA);
-      if (dias <= 1) throw new ErrorSiesa("SIESA tiene demasiados productos creados en un mismo día.");
+      if (dias <= 1) throw new ErrorSiesa("SIESA tiene demasiados productos creados o modificados en un mismo día.");
       const medio = inicio + Math.floor(dias / 2) * DIA;
       return (await Promise.all([tramo(inicio, medio), tramo(medio, fin)])).flat();
     };
@@ -335,7 +362,7 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     const tramos = [];
     for (let d = inicio; d < fin; d += DIAS_CREADOS * DIA) tramos.push([d, Math.min(d + DIAS_CREADOS * DIA, fin)]);
     const filas = (await Promise.all(tramos.map((t) => tramo(...t)))).flat();
-    return new Map(filas.filter((f) => Number(f.f120_id_cia ?? 1) === 1).map((f) => [String(f.f120_id), texto(f.f120_fecha_creacion).slice(0, 16)]));
+    return comoProductos(filas);
   }
 
   /** Costo promedio y existencia por bodega, en vivo (t400). */
@@ -383,5 +410,5 @@ export function crearSiesa({ env = process.env, fetchImpl = globalThis.fetch, es
     return { resultado: "aceptado", detalle: null, respuesta: cuerpo };
   }
 
-  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerUnidadesDe, leerCostosBodega, leerCreados, publicar };
+  return { envioActivo, leerCambios, leerPrecios, leerPreciosLista, leerIcoLista, leerComprasVivas, leerUnidades, leerUnidadesDe, leerCostosBodega, leerCreados, leerModificados, leerItems, leerActivos, publicar };
 }

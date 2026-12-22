@@ -3,9 +3,9 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
+import { cumpleBusqueda, productoProvisional, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
-import { rutasLiquidador, RUTA_LIQUIDADOR } from "../src/liquidador/rutas.js";
+import { rutasLiquidador, RUTA_LIQUIDADOR, tareaLiquidador } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
 import { armarPlano, crearSiesa } from "../src/liquidador/siesa.js";
 
@@ -314,7 +314,7 @@ test("los creados se leen por tramos de días, y el que llena la página se part
     return Response.json({ codigo: 0, detalle: { Table: filas } });
   } });
   const creados = await siesa.leerCreados("2026-12-01", "2026-12-22");
-  assert.deepEqual([...creados].sort(), [["1", "2026-12-01T17:08"], ["11", "2026-12-11T17:08"], ["18045", "2026-12-21T17:08"]]);
+  assert.deepEqual([...creados].map(([item, p]) => [item, p.creado]).sort(), [["1", "2026-12-01T17:08"], ["11", "2026-12-11T17:08"], ["18045", "2026-12-21T17:08"]]);
   assert.equal(pedidos.length, 4);
 });
 
@@ -387,7 +387,7 @@ function montar({ envio = true, vigente = 18900, resultado = { resultado: "acept
     envioActivo: () => envio,
     leerUnidades: async () => [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }],
     leerCostosBodega: async () => ({}),
-    leerCreados: async () => new Map(), leerComprasVivas: async () => { throw new Error("401"); }, // sin la consulta registrada se sigue con la base
+    leerCreados: async () => new Map(), leerModificados: async () => new Map(), leerItems: async () => new Map(), leerActivos: async () => new Set(), leerComprasVivas: async () => { throw new Error("401"); }, // sin la consulta registrada se sigue con la base
     leerPrecios: async (_item, listas) => Object.fromEntries(listas.map((lista) => [lista, [
       { um: "P6", precio: vigente, desde: "2026-09-12", hasta: null, actualizado: "", id: 1 },
       ...(enviados.length && queda ? [{ um: "P6", precio: 19900, desde: "2026-12-16", hasta: null, actualizado: "", id: 2 }] : []),
@@ -520,19 +520,24 @@ test("lee los cambios de muchos productos juntos y parte el grupo si la respuest
 
 /* ── Listado y lote ─────────────────────────────────────────────────────── */
 /** Un Pilsen que la caja vende por unidad y por P6, un P24 con precio que hace días no se vende, y uno que nadie mueve. */
-function listado({ exacto = {}, porTienda = [] } = {}) {
+function listado({ exacto = {}, porTienda = [], deSiesa = [], fuera = [], cambiados = [] } = {}) {
   const maestro = (item, descripcion, o = {}) => ({ item, descripcion, grupo: "41-LICORES", subgrupo: null, proveedor: "BAVARIA", marca: null, negocio: "Abarrotes", unidad: "UND", tipo: "INVENTARIO 19%", descodificado: false, costoPromedio: 2000, ultimoCosto: 2000, ...o });
   const productos = [maestro("2582", "PILSEN"), maestro("99", "QUIETO"), maestro("50", "RECIEN COMPRADO")];
+  // El maestro completo trae además lo que no se liquida y el código de cada tipo de inventario.
+  const completo = [...productos.map((p) => ({ ...p, codigoTipo: "ING19AB04", enLista: true })), ...fuera.map((item) => ({ ...maestro(item, "N/A"), codigoTipo: "INEXCCA01", tipo: "INVENTARIO CARNES EXENTO", enLista: false }))];
   const venta = (bodega, um, factor, precio, ico) => ({ item: "2582", bodega, um, factor, precio, ico, fecha: "2026-12-14" });
-  const pool = { query: async (sql, v = []) => ({ rows: /FROM maestro/.test(sql) ? (v.length ? productos.filter((p) => Array.isArray(v[0]) ? v[0].includes(p.item) : true) : productos)
+  const pool = { query: async (sql, v = []) => ({ rows: /AS "enLista"/.test(sql) ? completo : /WHERE item = \$1/.test(sql) && /FROM maestro/.test(sql) ? productos.filter((p) => p.item === v[0]).map((p) => ({ ...p, activo: true })) : /FROM maestro/.test(sql) ? (v.length ? productos.filter((p) => Array.isArray(v[0]) ? v[0].includes(p.item) : true) : productos)
     : /ventas_pdv_detalle/.test(sql) ? [venta("PV001", "UND", 1, 3200, 500), venta("PV001", "P6", 6, 18000, 3000), venta("00301", "P6", 6, 18900, 3000)]
       : /resumen_item_mensual/.test(sql) ? [{ item: "2582", bodegas: ["PV001", "00301"] }]
         : /ROUND\(costo\)/.test(sql) ? porTienda
+        : /merkahorro_siesa\.compras/.test(sql) && deSiesa.some((p) => p.item === v[0]) ? [] // recién creado: sin compras
         : /merkahorro_siesa\.compras/.test(sql) ? ["2582", "50"].map((item) => ({ item, fecha: "2026-12-09", documento: "CEA-1", um: "UND", cantidad: 10, bruto: 15000, descuentos: 0, ico: 5000, otros: 0 })) : [] }) };
   const fila = (um, precio, desde = "2026-01-01") => ({ lista: "P01", um, precio, desde, hasta: null, actualizado: "", id: 1 });
   const siesa = {
     envioActivo: () => true,
-    leerCreados: async () => new Map(), leerComprasVivas: async () => new Map(),
+    leerCreados: async () => new Map(deSiesa.filter((p) => !p.recien).map((p) => [p.item, p])), leerModificados: async () => new Map(cambiados.map((p) => [p.item, p])),
+    leerItems: async (items) => new Map(deSiesa.filter((p) => items.includes(p.item)).map((p) => [p.item, p])), leerActivos: async () => new Set(deSiesa.filter((p) => p.activo).map((p) => p.item)),
+    leerUnidades: async () => [{ um: "UND", factor: 1 }], leerCostosBodega: async () => ({}), leerComprasVivas: async () => new Map(),
     leerUnidadesDe: async (items) => new Map(items.map((i) => [i, i === "2582" ? [{ um: "UND", factor: 1 }, { um: "P6", factor: 6 }, { um: "P24", factor: 24 }] : [{ um: "UND", factor: 1 }]])),
     leerCambios: async (items, _desde, { soloEmpaques } = {}) => new Map(items.map((i) => [i, soloEmpaques ? [fila("P24", 70000)] : []])),
     leerPrecios: async (item, listas) => { if (exacto[item]) throw exacto[item]; return Object.fromEntries(listas.map((l) => [l, l === "P01" ? [fila("UND", 3200), fila("P6", 18000)] : []])); },
@@ -562,7 +567,7 @@ test("una copia nueva del servidor usa lo que ya resumió otra, y sin la tabla s
     if (/resumen_item_mensual|ventas_pdv_detalle|merkahorro_siesa\.compras/.test(sql)) pesadas++;
     return { rows: [] };
   } });
-  const siesa = { leerCreados: async () => new Map(), leerComprasVivas: async () => new Map() };
+  const siesa = { leerCreados: async () => new Map(), leerModificados: async () => new Map(), leerItems: async () => new Map(), leerActivos: async () => new Set(), leerComprasVivas: async () => new Map() };
   const abrir = async (conTabla) => { pesadas = 0; await crearServicio({ pool: pool(conTabla), siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} }).catalogo({}); return pesadas; };
   assert.deepEqual([await abrir(true), await abrir(true), await abrir(false)], [4, 0, 4]);
   // Lo que guardó una versión con otras tiendas no sirve, aunque sea del mismo día y la misma carga.
@@ -570,11 +575,90 @@ test("una copia nueva del servidor usa lo que ya resumió otra, y sin la tabla s
   assert.equal(await abrir(true), 4);
 });
 
+test("la lista cuenta por dónde va, y las compras de SIESA y el maestro se leen una vez para todas las copias", async () => {
+  const guardado = new Map();
+  let [maestros, deSiesa] = [0, 0];
+  const pool = { query: async (sql, v = []) => {
+    if (/INSERT INTO liquidador\.lecturas/.test(sql)) { guardado.set(v[0], { marca: v[1], datos: JSON.parse(v[2]) }); return { rows: [] }; }
+    if (/liquidador\.lecturas/.test(sql)) return { rows: guardado.get(v[0])?.marca === v[1] ? [guardado.get(v[0])] : [] };
+    if (/sync_state/.test(sql)) return { rows: [{ flujo: "maestros", hasta: new Date("2026-12-15T10:00:00Z") }] };
+    if (/maestro AS/.test(sql)) maestros++;
+    return { rows: [] };
+  } };
+  const siesa = { leerCreados: async () => new Map(), leerModificados: async () => new Map(), leerItems: async () => new Map(), leerActivos: async () => new Set(), leerComprasVivas: async (avisar) => { deSiesa++; avisar(1000, 4476); avisar(4476, 4476); return new Map(); } };
+  const abrir = async () => {
+    const avances = [];
+    await crearServicio({ pool, siesa, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} }).catalogo({}, (a) => avances.push(a));
+    return avances;
+  };
+  const primera = await abrir();
+  assert.deepEqual(primera.filter((a) => a.paso === "siesa"), [{ paso: "siesa", hechos: 1000, total: 4476 }, { paso: "siesa", hechos: 4476, total: 4476 }, { paso: "siesa", listo: true }]);
+  assert.deepEqual(primera.filter((a) => a.listo).map((a) => a.paso).sort(), ["caja", "compras", "costos", "productos", "siesa"]);
+  await abrir();
+  assert.deepEqual([maestros, deSiesa], [1, 1]);
+});
+
 test("lo que no se vende ni se compra no se lista, pero buscándolo aparece, y con todos sus empaques", async () => {
   assert.ok(!(await listado().catalogo({})).items.some((p) => p.item === "99"));
   const { items } = await listado().catalogo({ q: "todo" });
   assert.ok(items.some((p) => p.item === "99"));
   assert.deepEqual(items.filter((p) => p.item === "2582").map((p) => [p.um, p.precio]).sort(), [["P24", 70000], ["P6", 18000], ["UND", 3200]]);
+});
+
+const deSiesa = (item, descripcion, o = {}) => ({ item, descripcion, unidad: "UND", codigoTipo: "INEXCCA01", impuesto: "0101", creado: "2026-12-15T09:00", activo: true, ...o });
+
+test("un producto que SIESA ya tiene y la base no sale en la lista, y buscando su código, al instante", async () => {
+  const servicio = listado({ fuera: ["70"], deSiesa: [deSiesa("18045", "COMBO AHORRADOR"), deSiesa("70", "N/A"), deSiesa("71", "APAGADO", { activo: false }), deSiesa("18047", "COMBO NUEVO", { recien: true })] });
+  const nuevos = (await servicio.catalogo({ cambio: "nuevos" })).items;
+  assert.deepEqual(nuevos.map((p) => [p.item, p.negocio, p.iva, p.grupo, p.ultimoCosto, p.objetivo, p.creado]), [["18045", "Carnes", 0, null, 0, 21, "2026-12-15T09:00"]]);
+  // Creado después de la última lectura: por nombre todavía no, por código sí.
+  // (La base de mentira devuelve lo suyo con cualquier búsqueda: se miran solo los que vinieron de SIESA.)
+  const buscados = async (q) => (await servicio.catalogo({ q })).items.filter((p) => p.provisional).map((p) => [p.item, p.creado]);
+  assert.deepEqual(await buscados("combo"), [["18045", "2026-12-15T09:00"]]);
+  assert.deepEqual(await buscados("18047"), [["18047", "2026-12-15T09:00"]]);
+  assert.deepEqual(await buscados("18099"), []);
+  // Y se puede abrir y liquidar.
+  const ficha = await servicio.ficha("18047");
+  assert.deepEqual([ficha.producto.activo, ficha.producto.iva, ficha.politica.margen, ficha.ico.exigido], [true, 0, 21, false]);
+  assert.equal((await servicio.precios("18047")).sedes.length, 10);
+  assert.deepEqual((await servicio.lote(["18045", "18047"])).productos.map((p) => p.producto.item).sort(), ["18045", "18047"]);
+  await assert.rejects(servicio.ficha("71"), /no existe/);
+});
+
+test("un nombre cambiado en SIESA se ve y se puede buscar", async () => {
+  const servicio = listado({ cambiados: [{ item: "2582", descripcion: "PILSEN RENOVADA" }] });
+  assert.ok((await servicio.catalogo({})).items.some((p) => p.descripcion === "PILSEN RENOVADA"));
+  assert.equal((await servicio.ficha("2582")).producto.descripcion, "PILSEN RENOVADA");
+});
+
+test("un producto recién creado: el IVA sale de su tipo, y lo que no se conoce no se adivina", () => {
+  const tipos = { ING19AB04: "INVENTARIO ABARROTES GRAVADO 19%", INEXCFR01: "INVENTARIO FRUVER EXCLUIDO", "SUM-EXC": "SUMINISTROS EXCLUIDOS" };
+  const de = (codigoTipo, impuesto) => { const p = productoProvisional(deSiesa("1", "X", { codigoTipo, impuesto }), tipos); return p && [p.negocio, ivaDelTipo(p.tipo), p.exigeIco]; };
+  assert.deepEqual([de("ING19AB04", "1901"), de("INEXCFR01", "0100"), de("ING19AB04", "1913")], [["Abarrotes", 19, false], ["Fruver", 0, false], ["Abarrotes", 19, true]]);
+  assert.deepEqual([de("ING19AB04", "9999"), de("INXXAB09", "1901")], [["Abarrotes", null, false], ["Abarrotes", null, false]]);
+  assert.deepEqual([de("SUM-EXC", "0000"), de("S-NUEVO", "0000")], [null, null]);
+  const p = { item: "18045", descripcion: "COMBO AHORRADOR X 500" };
+  assert.deepEqual(["45", "018045", "500", "ahorr combo", "5", "queso"].map((q) => cumpleBusqueda(p, q)), [true, true, true, true, true, false]);
+});
+
+test("un licor recién creado pide el impuesto al consumo antes de publicar", async () => {
+  const servicio = listado({ deSiesa: [deSiesa("190001", "AGUARDIENTE", { codigoTipo: "ING19AB04", impuesto: "1914" })] });
+  assert.equal((await servicio.ficha("190001")).ico.exigido, true);
+  assert.equal((await servicio.lote(["190001"])).productos[0].ico.exigido, true);
+  const linea = { lista: "P01", um: "UND", precio: 50000, ico: 0, precioAnterior: 3200 };
+  await assert.rejects(servicio.publicar(leerPublicacion({ id: ID, item: "190001", fechaActivacion: "2026-12-16", regla: {}, lineas: [linea] }, HOY), { userId: "u" }), /impuesto al consumo/);
+});
+
+test("la tarea programada exige su clave y no publica nada", async () => {
+  const responder = async (clave, enviada) => {
+    let salida;
+    const response = { set() {}, status(n) { this.codigo = n; return this; }, json(b) { salida = [this.codigo ?? 200, b.ok]; return this; } };
+    const siesa = { leerCreados: async () => new Map(), leerModificados: async () => new Map(), leerComprasVivas: async () => new Map(), publicar: () => assert.fail("no debe publicar") };
+    await tareaLiquidador({ query: async () => ({ rows: [] }) }, { siesa, clave })({ get: () => enviada }, response);
+    return salida;
+  };
+  assert.deepEqual([await responder("", "Bearer "), await responder(undefined, "Bearer undefined"), await responder("abc", undefined), await responder("abc", "Bearer abd"), await responder("abc", "Bearer abc")],
+    [[503, false], [503, false], [401, false], [401, false], [200, true]]);
 });
 
 test("con varias tiendas elegidas cuentan solo sus precios", async () => {
@@ -643,7 +727,7 @@ test("cada etiqueta trae su unidad de negocio y su grupo, para mandar solo lo de
   const pool = { query: async (sql) => ({ rows: /GROUP BY fecha_activacion/.test(sql) ? [{ fecha: "2026-12-16" }]
     : /SELECT item, descripcion, lineas/.test(sql) ? [{ item: "5051", descripcion: "KIWI KILO", lineas: [linea] }, { item: "77", descripcion: "SIN MAESTRO", lineas: [linea] }]
       : /FROM maestro/.test(sql) ? productos : [] }) };
-  const servicio = crearServicio({ pool, siesa: { leerCreados: async () => new Map(), leerComprasVivas: async () => new Map() }, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
+  const servicio = crearServicio({ pool, siesa: { leerCreados: async () => new Map(), leerModificados: async () => new Map(), leerItems: async () => new Map(), leerActivos: async () => new Set(), leerComprasVivas: async () => new Map() }, ahora: () => new Date("2026-12-15T15:00:00Z"), log() {} });
   const { tiendas } = await servicio.etiquetas();
   assert.deepEqual(tiendas[0].cambios.map((c) => [c.item, c.negocio, c.grupo]), [["5051", "Fruver", "40-FRUTAS"], ["77", null, null]]);
 });

@@ -31,7 +31,7 @@ import { rutasClientes } from "./src/clientes/rutas.js";
 import { rutasDiarias } from "./src/diarias/rutas.js";
 import { rutasInventario } from "./src/inventario/rutas.js";
 import { rutasItems } from "./src/items/rutas.js";
-import { rutasLiquidador, RUTA_LIQUIDADOR } from "./src/liquidador/rutas.js";
+import { rutasLiquidador, RUTA_LIQUIDADOR, tareaLiquidador } from "./src/liquidador/rutas.js";
 import { rutasPos } from "./src/pos/rutas.js";
 
 const allowedOrigins = origenesPermitidos(process.env.POWER_BI_ALLOWED_ORIGINS);
@@ -175,6 +175,9 @@ app.use(
   requiereModulo(RUTA_LIQUIDADOR, { modo: "enforce", resolverAcceso }),
   rutasLiquidador(pool),
 );
+
+/* Tarea programada: lee lo pesado antes de que alguien entre. Se protege con CRON_SECRET. */
+app.get("/api/tareas/liquidador-precios", tareaLiquidador(pool));
 
 app.use((_request, response) => {
   response.status(404).json({ ok: false, error: "Ruta no encontrada." });

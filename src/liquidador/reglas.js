@@ -44,7 +44,9 @@ const POLITICA_FRUVER = { margen: 30, minimo: 18, redondeo: 50 };
 const POLITICA_CARNES = { margen: 21, minimo: 18, redondeo: 50 };
 const POLITICA_GENERAL = { margen: 22, minimo: 12, redondeo: 50 };
 
-export function politicaInicial(grupo) {
+export function politicaInicial(grupo, negocio) {
+  // Recién creado: todavía no se sabe el grupo, pero sí de qué negocio es.
+  if (!texto(grupo)) return negocio === "Fruver" ? POLITICA_FRUVER : negocio === "Carnes" ? POLITICA_CARNES : POLITICA_GENERAL;
   const codigo = texto(grupo).slice(0, 3);
   if (codigo === "40-") return POLITICA_FRUVER;
   if (codigo === "12-") return POLITICA_CARNES;
@@ -94,8 +96,9 @@ export function leerItem(valor) {
   return /^\d{1,7}$/.test(item) && Number(item) > 0 ? String(Number(item)) : null;
 }
 
-export const hoyEnColombia = (ahora = new Date()) =>
-  new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Bogota" }).format(ahora);
+// Uno solo: crearlo en cada llamada costaba la mitad del tiempo de la lista, que pregunta el día miles de veces (2026-12-22).
+const DIA_COLOMBIA = new Intl.DateTimeFormat("sv-SE", { timeZone: "America/Bogota" });
+export const hoyEnColombia = (ahora = new Date()) => DIA_COLOMBIA.format(ahora);
 
 export function sumarDias(fecha, dias) {
   const d = new Date(`${fecha}T00:00:00Z`);
@@ -113,6 +116,37 @@ export function ivaDelTipo(tipo) {
   if (/EXCLUIDO|EXENTO/.test(t)) return 0;
   const tasa = /(\d{1,2})\s*%/.exec(t);
   return tasa ? Number(tasa[1]) : null;
+}
+
+/** Grupos impositivos de SIESA que llevan impuesto al consumo, y los que no. Salen de comparar 7.666 productos y 766 licores (2026-12-22). */
+const IMPUESTOS_CON_ICO = ["1913", "1914", "1916", "1920"];
+const IMPUESTOS_SIN_ICO = ["0000", "0001", "0009", "0010", "0011", "0012", "0014", "0100", "0101", "0501", "1901", "1915", "1922", "1923", "1924", "1925"];
+export const exigeIco = (deSiesa) => IMPUESTOS_CON_ICO.includes(deSiesa?.impuesto);
+
+/**
+ * Un producto que SIESA ya tiene y la réplica todavía no, con la forma del maestro. null = no es de los que se liquidan.
+ * Si su tipo o su impuesto no se conocen queda sin IVA, y así no se puede publicar: no se adivina.
+ */
+export function productoProvisional({ item, descripcion, unidad, codigoTipo, impuesto, creado }, tipos) {
+  const tipo = tipos[codigoTipo] ?? "";
+  if (tipo ? !/^INVENTARIO/i.test(tipo) : !/^IN/i.test(codigoTipo)) return null;
+  const conocido = IMPUESTOS_CON_ICO.includes(impuesto) || IMPUESTOS_SIN_ICO.includes(impuesto);
+  return {
+    item, descripcion, grupo: null, subgrupo: null, proveedor: null, marca: null, unidad,
+    negocio: /FRUVER/i.test(tipo) ? "Fruver" : /CARNES/i.test(tipo) ? "Carnes" : "Abarrotes",
+    tipo: conocido ? tipo : "", activo: true, descodificado: false, nuevo: true, costoPromedio: null, ultimoCosto: null, provisional: true, creado, exigeIco: exigeIco({ impuesto }),
+  };
+}
+
+/** ¿Lo encuentra la búsqueda? El mismo criterio que `consultarCatalogo`. */
+export function cumpleBusqueda({ item, descripcion }, q) {
+  const palabras = texto(q).toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8);
+  const nombre = descripcion.toLowerCase();
+  if (palabras.length === 1 && /^\d+$/.test(palabras[0])) {
+    const codigo = palabras[0].replace(/^0+(?=\d)/, "");
+    return nombre.includes(codigo) || (palabras[0].length > 1 ? item.includes(codigo) : item === codigo);
+  }
+  return palabras.every((p) => nombre.includes(p));
 }
 
 /**
@@ -325,7 +359,7 @@ export function presentacionesDe({ ventas, cambios, unidad, factores, sedes, dia
 }
 
 /** Regla de un grupo: la guardada o la de arranque. */
-export const politicaDe = (politicas, grupo) => politicas[grupo] ?? politicaInicial(grupo);
+export const politicaDe = (politicas, grupo, negocio) => politicas[grupo] ?? politicaInicial(grupo, negocio);
 
 /** Órdenes del listado: uno por columna. Sin dato va al final en los dos sentidos. */
 const ORDENES = {
