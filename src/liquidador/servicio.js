@@ -6,7 +6,7 @@ import * as bd from "./consultas.js";
 import {
   cumpleBusqueda, exigeIco, productoProvisional,
   agrupar, BODEGAS_SOLO_CARNES, bodegasFueraDel, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, cumpleFiltros, ErrorSolicitud, etiquetasPorTienda, hoyEnColombia, ivaDelTipo,
-  juntarCompras, leerTiendas, liquidar, ordenar, politicaDe, politicaInicial, precioDeHoy, precioEnTienda, preciosPorUnidad, presentacionesDe, resumirCompra, SEDES, sedesDel, sumarDias, texto, ultimaCompraViva, validarCompra,
+  juntarCompras, leerTiendas, liquidar, ordenar, politicaDe, politicaInicial, precioDeHoy, precioEnTienda, preciosPorUnidad, presentacionesDe, resumirCompra, sedeAparte, SEDES, sedesDel, sedesPosibles, sumarDias, texto, ultimaCompraViva, validarCompra,
 } from "./reglas.js";
 import { armarPlano, enTandas } from "./siesa.js";
 
@@ -392,12 +392,15 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
     const recientes = juntarCompras(porTienda.get(producto.item), vivas?.get(producto.item));
     const { compra, ...general } = costoSinCompra(costoVigente(producto, compras, ultimaCompraViva(vivas?.get(producto.item), producto.negocio)));
     const { compra: _compra, ico: _ico, ...costo } = costoSegun(general, recientes, producto.negocio, sedes);
+    // Mirando solo la tienda que va aparte, las compras que se muestran son las suyas.
+    const aparte = sedeAparte(producto.negocio, sedes);
+    const propias = aparte ? (await bd.consultarCompras(pool, producto.item, [], aparte.bodega)).map(resumirCompra) : [];
     return {
       costoTiendas: costoPorTienda(recientes, producto.negocio), costoGeneral: general.ultimoCosto,
       costos: costosDistintos(comprasDe(recientes, producto.negocio, sedes)),
       producto: { ...producto, ...costo, iva: ivaDelTipo(producto.tipo) },
       // La compra de hoy que todavía no está en la base va primera en la lista.
-      compras: compra && compra !== compras[0] ? [compra, ...compras] : compras,
+      compras: propias.length ? propias : compra && compra !== compras[0] ? [compra, ...compras] : compras,
     };
   }
 
@@ -463,7 +466,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
       hoy: dia, historialListo: true, envioActivo: siesa.envioActivo(),
       productos: productos.map((p) => {
         const recientes = cambiosDe(p);
-        const suyas = sedesDel(p.negocio);
+        const suyas = sedesPosibles(p.negocio);
         const conIco = (compras.get(p.item) ?? []).find((c) => c.ico > 0);
         const caja = !pagaIco(p, conIco) ? {} : Object.fromEntries(p.ventas.flatMap((v) => {
           const sede = suyas.find((s) => s.bodega === v.bodega);
@@ -480,7 +483,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
           precios: {
             unidades: unidades.get(p.item),
             sedes: suyas.map((s) => ({
-              lista: s.lista, nombre: s.nombre, carniceria: s.carniceria,
+              lista: s.lista, nombre: s.nombre, carniceria: s.carniceria, aparte: s.aparte,
               precios: Object.fromEntries(unidades.get(p.item).flatMap(({ um }) => {
                 const precio = precioEnTienda({ ventas: p.ventas, cambios: recientes, um, dia }, s);
                 return precio ? [[um, precio]] : [];
@@ -554,7 +557,7 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
 
   /** Precio de cada tienda y presentación, y costo por bodega, en vivo desde SIESA. Solo las tiendas de su negocio. */
   async function precios(item, { sedes: pedidas = SEDES, conCosto = true, negocio } = {}) {
-    const sedes = sedesDel(negocio === undefined ? await negocioDe(item) : negocio, pedidas);
+    const sedes = sedesPosibles(negocio === undefined ? await negocioDe(item) : negocio, pedidas);
     const dia = hoy();
     const propias = conCosto ? await siesa.leerUnidades(item) : unidades.get(item);
     if (!propias.length) throw new ErrorSolicitud("SIESA no tiene presentaciones para este producto.", 404);
@@ -633,10 +636,14 @@ export function crearServicio({ pool, siesa, ahora = () => new Date(), log = con
 
     const ico = await leerIco(producto, compras);
     const tieneIco = ico.exigido || ico.compra || Object.values(ico.caja).some((v) => v > 0);
-    const suyas = sedesDel(producto.negocio);
-    const ajenas = [...new Set(solicitud.lineas.filter((l) => !suyas.some((s) => s.lista === l.lista)).map((l) => SEDES.find((s) => s.lista === l.lista).nombre))];
+    const pedidas = SEDES.filter((s) => solicitud.lineas.some((l) => l.lista === s.lista));
+    const suyas = sedesPosibles(producto.negocio, pedidas);
+    const ajenas = pedidas.filter((s) => !suyas.some((x) => x.lista === s.lista)).map((s) => s.nombre);
+    // La que va aparte compra y cobra distinto: en el mismo envío que las demás es casi seguro un descuido.
+    const mezclada = pedidas.length > 1 && suyas.find((s) => s.aparte);
+    if (mezclada) throw new ErrorSolicitud(`${mezclada.nombre} se liquida aparte en ${producto.negocio}: elíjala sola para publicarle precios.`);
     if (ajenas.length) throw new ErrorSolicitud(`${ajenas.join(", ")} no liquida productos de ${producto.negocio ?? "este negocio"}.`);
-    const actual = await precios(producto.item, { sedes: suyas.filter((s) => solicitud.lineas.some((l) => l.lista === s.lista)), negocio: producto.negocio });
+    const actual = await precios(producto.item, { sedes: pedidas, negocio: producto.negocio });
     const factores = new Map(actual.unidades.map((u) => [u.um, u.factor]));
 
     const cambiaron = [];

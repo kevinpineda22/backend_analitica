@@ -189,12 +189,12 @@ export async function consultarCargas(pool) {
 }
 
 /** Últimas compras de un producto, la más reciente primero. */
-export async function consultarCompras(pool, item, bodegasFuera) {
+export async function consultarCompras(pool, item, bodegasFuera, soloBodega = null) {
   const { rows } = await pool.query(`
     SELECT ${COMPRA}
     FROM ${ESQUEMA}.compras
-    WHERE item = $1::int AND ${COMPRA_VALIDA} AND BTRIM(bodega) <> ALL($2::text[])
-    ORDER BY fecha::date DESC, id DESC LIMIT 12`, [item, bodegasFuera]);
+    WHERE item = $1::int AND ${COMPRA_VALIDA} AND BTRIM(bodega) <> ALL($2::text[]) AND ($3::text IS NULL OR BTRIM(bodega) = $3::text)
+    ORDER BY fecha::date DESC, id DESC LIMIT 12`, [item, bodegasFuera, soloBodega]);
   return rows;
 }
 

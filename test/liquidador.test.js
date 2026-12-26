@@ -3,7 +3,7 @@ import test from "node:test";
 import express from "express";
 import { requiereModulo } from "../src/auth/middleware.js";
 import { desglosar, sugerir } from "../src/liquidador/calculo.js";
-import { cumpleBusqueda, productoProvisional, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
+import { cumpleBusqueda, productoProvisional, comprasDe, contarOpciones, costoPorTienda, costosDistintos, costoSinCompra, costoVigente, cumpleCambio, etiquetasPorTienda, ivaDelTipo, juntarCompras, leerItem, leerPublicacion, leerTiendas, liquidar, ordenar, politicaInicial, preciosPorUnidad, resumirCompra, SEDES, sedesDel, sedesPosibles, bodegasFueraDel, ultimaCompraViva, validarCompra, precioDeHoy,
 } from "../src/liquidador/reglas.js";
 import { rutasLiquidador, RUTA_LIQUIDADOR, tareaLiquidador } from "../src/liquidador/rutas.js";
 import { crearServicio } from "../src/liquidador/servicio.js";
@@ -95,9 +95,14 @@ test("Carnes se propone al 21 %", () => {
 
 const compraDe = (bodega, proveedor, fecha, costo, o = {}) => ({ bodega, proveedor, fecha, costo, ico: 0, documento: "CEA-1", ...o });
 
-test("el costo de una tienda es el de su última compra o el del CEDI; Villahermosa solo en Carnes", () => {
+test("el costo de una tienda es el de su última compra o el del CEDI; el Fruver de Villahermosa va aparte", () => {
   const compras = [compraDe("00301", "A", "2026-12-15", 1500), compraDe("00201", "A", "2026-12-14", 900), compraDe("PV009", "B", "2026-12-13", 1300), compraDe("PV001", "A", "2026-12-12", 1200)];
-  assert.deepEqual([costoPorTienda(compras, "Fruver").P01, costoPorTienda(compras, "Fruver").P03, costoPorTienda(compras, "Fruver").P02], [1300, 1500, undefined]);
+  assert.deepEqual([costoPorTienda(compras, "Fruver").P01, costoPorTienda(compras, "Fruver").P03, costoPorTienda(compras, "Fruver").P02], [1300, 1500, 900]);
+  // Lo suyo no mueve el costo de las demás, y sin compras propias le vale el del CEDI.
+  const villa = leerTiendas("P02");
+  assert.deepEqual([comprasDe(compras, "Fruver", villa).map((c) => c.costo), comprasDe(compras.slice(2), "Fruver", villa).map((c) => c.costo)], [[900], [1300]]);
+  assert.equal(comprasDe(compras, "Fruver", leerTiendas("P01,P02")).some((c) => c.bodega === "00201"), false);
+  assert.equal(costoPorTienda(compras, "Abarrotes").P02, undefined);
   assert.equal(costoPorTienda(compras.slice(0, 2), "Carnes").P02, 900);
   assert.equal(costoPorTienda(compras.slice(0, 2), "Carnes").P01, undefined);
   assert.equal(comprasDe(compras, "Fruver").length, 3);
@@ -165,7 +170,7 @@ test("compras en vivo: cada bodega, proveedor y día, por unidad aunque llegue e
   const vivas = await responder(2).leerComprasVivas();
   assert.deepEqual(vivas.get("5065").find((c) => c.documento === "DSE-00032872" && c.bodega === "PV009"), { fecha: "2026-12-15", documento: "DSE-00032872", orden: 9, costo: 6500, bodega: "PV009", ico: 0, proveedor: "FRUTAS - SAS", um: "KL", unidades: 161 });
   assert.deepEqual(vivas.get("5065").map((c) => c.bodega).sort(), ["00201", "PV009", "PV009"]);
-  // Villahermosa cuenta solo en Carnes.
+  // Las compras de Villahermosa cuentan para el costo general solo en Carnes.
   assert.equal(ultimaCompraViva(vivas.get("5065"), "Fruver").bodega, "PV009");
   assert.equal(ultimaCompraViva(vivas.get("5065"), "Carnes").bodega, "00201");
   assert.deepEqual([vivas.get("8971")[0].costo, vivas.get("8971")[0].unidades], [4676.83, 48]);
@@ -173,10 +178,14 @@ test("compras en vivo: cada bodega, proveedor y día, por unidad aunque llegue e
   await assert.rejects(responder(50).leerComprasVivas(), /acortarle los días/);
 });
 
-test("Villahermosa se liquida solo en Carnes", () => {
+test("Villahermosa se liquida en Carnes con las demás, en Fruver solo si se elige sola, y en Abarrotes no", () => {
   const listas = (negocio) => sedesDel(negocio).map((s) => s.lista);
   assert.equal(listas("Carnes").includes("P02"), true);
   assert.equal(listas("Fruver").includes("P02") || listas("Abarrotes").includes("P02") || listas(null).includes("P02"), false);
+  assert.deepEqual(["Fruver", "Abarrotes"].map((n) => sedesDel(n, leerTiendas("P02")).length), [1, 0]);
+  assert.deepEqual(sedesDel("Fruver", leerTiendas("P01,P02")).map((s) => s.lista), ["P01"]);
+  assert.deepEqual(["Fruver", "Carnes", "Abarrotes"].map((n) => sedesPosibles(n).find((s) => s.lista === "P02")?.aparte), [true, undefined, undefined]);
+  assert.equal(sedesPosibles("Abarrotes").length, SEDES.length - 1);
   assert.equal(listas("Fruver").length, SEDES.length - 1);
   assert.deepEqual([bodegasFueraDel("Carnes"), bodegasFueraDel("Fruver")], [[], ["00201"]]);
   assert.throws(() => leerPublicacion(solicitud({ lineas: [{ ...solicitud().lineas[0], lista: "P09" }] }), HOY), /no es de una tienda/);
@@ -365,12 +374,12 @@ test("publicar distingue aceptado, rechazado e incierto", async () => {
 });
 
 /* ── Flujo de publicación ───────────────────────────────────────────────── */
-function montar({ envio = true, vigente = 18900, resultado = { resultado: "aceptado", respuesta: { codigo: 0 } }, queda = true, icoCompra = 1196694, icos = async () => ({ "P01/P6": 3053 }) } = {}) {
+function montar({ negocio, envio = true, vigente = 18900, resultado = { resultado: "aceptado", respuesta: { codigo: 0 } }, queda = true, icoCompra = 1196694, icos = async () => ({ "P01/P6": 3053 }) } = {}) {
   const guardadas = new Map();
   const enviados = [];
   const pool = {
     query: async (sql, v = []) => {
-      if (/FROM maestro WHERE item = \$1/.test(sql)) return { rows: [{ item: "2582", descripcion: "PILSEN", grupo: "41-LICORES", tipo: "INVENTARIO CERVEZAS 19%", activo: true, costoPromedio: 2534.59, ultimoCosto: 2476.29 }] };
+      if (/FROM maestro WHERE item = \$1/.test(sql)) return { rows: [{ item: "2582", descripcion: "PILSEN", grupo: "41-LICORES", negocio, tipo: "INVENTARIO CERVEZAS 19%", activo: true, costoPromedio: 2534.59, ultimoCosto: 2476.29 }] };
       if (/merkahorro_siesa\.compras/.test(sql)) return { rows: [{ fecha: "2026-12-09", documento: "CEA-1", um: "P6", cantidad: 2352, bruto: 4627540, descuentos: 0, ico: icoCompra, otros: 0 }] };
       if (/INSERT INTO liquidador\.publicaciones/.test(sql)) {
         if (guardadas.has(v[0])) throw Object.assign(new Error("dup"), { code: "23505" });
@@ -420,11 +429,20 @@ test("un producto sin compras ni precio recibe el primero en la tienda que se el
   assert.equal(p.lineas[0].margen, null);
 });
 
-test("un producto que no es de Carnes no se publica en Villahermosa, y no se manda nada", async () => {
+test("un producto de Abarrotes no se publica en Villahermosa, y no se manda nada", async () => {
   const m = montar();
   const linea = solicitud().lineas[0];
   await assert.rejects(m.publicar({ lineas: [linea, { ...linea, lista: "P02" }] }), /Villahermosa no liquida productos/);
   assert.equal(m.enviados.length, 0);
+});
+
+test("el Fruver de Villahermosa se publica solo, nunca en el mismo envío que otra tienda", async () => {
+  const m = montar({ negocio: "Fruver" });
+  const linea = solicitud().lineas[0];
+  await assert.rejects(m.publicar({ lineas: [linea, { ...linea, lista: "P02" }] }), /Villahermosa se liquida aparte en Fruver/);
+  assert.equal(m.enviados.length, 0);
+  await m.publicar({ lineas: [{ ...linea, lista: "P02" }] });
+  assert.equal(m.enviados.length, 1);
 });
 
 test("publica, relee SIESA y confirma; repetir el mismo envío no manda dos veces", async () => {

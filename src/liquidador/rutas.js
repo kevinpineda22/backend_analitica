@@ -79,7 +79,7 @@ export function rutasLiquidador(pool, { siesa = crearSiesa() } = {}) {
     return item;
   };
 
-  router.get("/tiendas", (_request, response) => response.json({ ok: true, data: SEDES.map(({ lista, nombre, negocio }) => ({ lista, nombre, negocio: negocio ?? null })) }));
+  router.get("/tiendas", (_request, response) => response.json({ ok: true, data: SEDES.map(({ lista, nombre, negocios, aparte }) => ({ lista, nombre, negocio: negocios?.join(" y ") ?? null, aparteEn: aparte ?? null })) }));
   router.get("/filtros", responder("No fue posible consultar los filtros.", (r) => servicio.filtros(r.query)));
   router.get("/items", conAvance("No fue posible consultar el catálogo.", (r, avisar) => servicio.catalogo(r.query, avisar)));
   router.get("/compras", responder("No fue posible consultar las compras.", (r) => servicio.validarCompras(r.query)));

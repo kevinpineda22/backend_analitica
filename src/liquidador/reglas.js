@@ -4,14 +4,15 @@ import { desglosar, ErrorCalculo, sugerir } from "./calculo.js";
 
 /**
  * Tiendas que se liquidan acá: la lista que cobra y su bodega (medido en ventas_pdv_detalle,
- * 2026-12-15). Una tienda con `negocio` se liquida solo en esa unidad de negocio, y solo ahí
- * cuentan sus compras para el costo: Villahermosa queda fuera de Fruver y Abarrotes, pero en
- * Carnes es la segunda que más vende y compra (Compras, 2026-12-18).
+ * 2026-12-15). Una tienda con `negocios` se liquida solo en esas unidades de negocio.
+ * `aparte`: el negocio en que va por su cuenta. Villahermosa compra ella misma casi todo su Fruver y lo cobra
+ * distinto (16 de 113 precios iguales a los de Copacabana, 2026-12-26): ahí solo cuenta si es la ÚNICA tienda
+ * elegida. Así «todas las tiendas» no le pisa los precios, ni sus compras cambian el costo de las demás.
  */
 // `carniceria`: vende algo de los otros negocios, pero un producto nuevo de esos no se activa ahí por defecto.
 export const SEDES = Object.freeze([
   { lista: "P01", bodega: "PV001", nombre: "Copacabana Principal" },
-  { lista: "P02", bodega: "00201", nombre: "Villahermosa", negocio: "Carnes" },
+  { lista: "P02", bodega: "00201", nombre: "Villahermosa", negocios: ["Carnes", "Fruver"], aparte: "Fruver" },
   { lista: "P03", bodega: "00301", nombre: "Girardota Parque" },
   { lista: "P04", bodega: "00401", nombre: "Girardota Llano" },
   { lista: "P05", bodega: "00501", nombre: "Carnes Barbosa", carniceria: true },
@@ -22,14 +23,24 @@ export const SEDES = Object.freeze([
   { lista: "P12", bodega: "01201", nombre: "Machado" },
 ]);
 
-/** Las tiendas en que se liquida un producto de ese negocio. */
-export const sedesDel = (negocio, sedes = SEDES) => sedes.filter((s) => !s.negocio || s.negocio === negocio);
+const seLiquida = (sede, negocio) => !sede.negocios || sede.negocios.includes(negocio);
+const vaAparte = (sede, negocio) => Boolean(sede.aparte) && sede.aparte === negocio;
 
-/** Bodegas cuyas compras no cuentan para el costo de un producto de ese negocio. */
-export const bodegasFueraDel = (negocio) => SEDES.filter((s) => s.negocio && s.negocio !== negocio).map((s) => s.bodega);
+/** De las tiendas elegidas, en las que se liquida un producto de ese negocio. La que va aparte, solo si es la única. */
+export const sedesDel = (negocio, sedes = SEDES) => sedes.filter((s) => seLiquida(s, negocio) && (!vaAparte(s, negocio) || sedes.length === 1));
 
-/** Bodegas que solo cuentan en Carnes (para la consulta de todas las últimas compras). */
-export const BODEGAS_SOLO_CARNES = Object.freeze(SEDES.filter((s) => s.negocio === "Carnes").map((s) => s.bodega));
+/** Todas las tiendas donde se le puede poner precio, con `aparte: true` en la que hay que elegir sola. */
+export const sedesPosibles = (negocio, sedes = SEDES) => sedes.filter((s) => seLiquida(s, negocio))
+  .map(({ aparte, negocios: _negocios, ...s }) => (vaAparte({ aparte }, negocio) ? { ...s, aparte: true } : s));
+
+/** Bodegas cuyas compras no cuentan para el costo general de un producto de ese negocio. */
+export const bodegasFueraDel = (negocio) => SEDES.filter((s) => !sedesDel(negocio).includes(s)).map((s) => s.bodega);
+
+/** Bodegas que en el costo general solo cuentan en Carnes (para la consulta de todas las últimas compras). */
+export const BODEGAS_SOLO_CARNES = Object.freeze(SEDES.filter((s) => bodegasFueraDel("Fruver").includes(s.bodega)).map((s) => s.bodega));
+
+/** La tienda elegida, si va por su cuenta en ese negocio; si no, null. */
+export const sedeAparte = (negocio, sedes) => (sedes?.length === 1 && vaAparte(sedes[0], negocio) ? sedes[0] : null);
 
 /** De las compras en vivo de un producto (la última de cada bodega), la última que cuenta para su negocio. */
 export function ultimaCompraViva(compras, negocio) {
@@ -236,15 +247,19 @@ export function juntarCompras(guardadas = [], vivas = []) {
 /**
  * Las compras que cuentan para un producto de ese negocio; con `sedes`, solo las que llegaron a esas tiendas.
  * Una bodega que no es de ninguna tienda es el CEDI (PV009), por donde entra casi todo el Fruver: surte a todas.
+ * La tienda que va aparte cuesta lo que ella compró; solo si no compró, lo del CEDI.
  */
 export function comprasDe(compras, negocio, sedes = null) {
+  const aparte = sedeAparte(negocio, sedes);
+  const propias = aparte ? compras.filter((c) => c.bodega === aparte.bodega) : [];
+  if (propias.length) return propias;
   const fuera = bodegasFueraDel(negocio);
   return compras.filter((c) => !fuera.includes(c.bodega)
     && (!sedes || sedes.some((s) => s.bodega === c.bodega) || !SEDES.some((s) => s.bodega === c.bodega)));
 }
 
 /** El costo por unidad de cada tienda, `{ P01: 1200 }`: su última compra (o la del CEDI). La que no compró no aparece. */
-export const costoPorTienda = (compras, negocio) => Object.fromEntries(sedesDel(negocio).flatMap((s) => {
+export const costoPorTienda = (compras, negocio) => Object.fromEntries(SEDES.filter((s) => seLiquida(s, negocio)).flatMap((s) => {
   const costo = comprasDe(compras, negocio, [s])[0]?.costo;
   return costo ? [[s.lista, costo]] : [];
 }));
